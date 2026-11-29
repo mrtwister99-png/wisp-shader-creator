@@ -1,20 +1,22 @@
-use crate::{timeline::SceneState, viewport::Camera};
+use crate::{material::MaterialRegistry, timeline::SceneState, viewport::Camera};
 use egui_wgpu::{Renderer as EguiRenderer, ScreenDescriptor};
 use glam::Vec3;
-use std::borrow::Cow;
 use std::sync::Arc;
+use std::{borrow::Cow, collections::HashMap};
 use wgpu::util::DeviceExt;
 use winit::{dpi::PhysicalSize, window::Window};
 
 const VIEWPORT_BACKGROUND_SRGB: [u8; 3] = [222, 222, 222];
 const GRID_EXTENT: i32 = 8;
 const CIRCLE_SEGMENTS: usize = 24;
-const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Float32, 2 => Float32, 3 => Float32x4, 4 => Float32
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::material::default_materials;
     use crate::timeline::{compile_source, evaluate, Movement, Point};
 
     #[test]
@@ -25,8 +27,9 @@ mod tests {
         .unwrap();
         let state = evaluate(&timeline, timeline.scene_end());
         let camera = Camera::default();
-        let visible = build_scene_vertices(&state, &camera, &[]);
-        let hidden = build_scene_vertices(&state, &camera, &["ink".to_string()]);
+        let materials = MaterialRegistry::default();
+        let visible = build_scene_vertices(&state, &camera, &[], &materials, 0.0);
+        let hidden = build_scene_vertices(&state, &camera, &["ink".to_string()], &materials, 0.0);
 
         assert!(visible.len() > 204);
         assert_eq!(visible.len() - hidden.len(), 12);
@@ -46,7 +49,13 @@ mod tests {
             strokes: Vec::new(),
             active_movement: None,
         };
-        let vertices = build_scene_vertices(&state, &Camera::default(), &[]);
+        let vertices = build_scene_vertices(
+            &state,
+            &Camera::default(),
+            &[],
+            &MaterialRegistry::default(),
+            0.0,
+        );
 
         assert_eq!(vertices.len(), 204 + 216);
     }
@@ -65,10 +74,11 @@ mod tests {
             }),
         };
         let camera = Camera::default();
-        let vertices = build_scene_vertices(&scene, &camera, &[]);
+        let materials = MaterialRegistry::default();
+        let vertices = build_scene_vertices(&scene, &camera, &[], &materials, 0.5);
         let movement_vertices: Vec<_> = vertices
             .iter()
-            .filter(|vertex| vertex[3..7] == [0.093, 0.497, 0.922, 0.55])
+            .filter(|vertex| vertex[5..9] == [0.093, 0.497, 0.922, 0.55])
             .collect();
 
         assert_eq!(movement_vertices.len(), 6);
@@ -77,7 +87,7 @@ mod tests {
             .all(|vertex| vertex[0] >= -0.01 && vertex[0] <= 1.01));
 
         scene.active_movement = None;
-        let without_movement = build_scene_vertices(&scene, &camera, &[]);
+        let without_movement = build_scene_vertices(&scene, &camera, &[], &materials, 0.5);
         assert_eq!(vertices.len() - without_movement.len(), 6);
     }
 
@@ -86,6 +96,42 @@ mod tests {
         let rect = egui::Rect::from_min_max(egui::pos2(5.0, 10.0), egui::pos2(45.0, 50.0));
 
         assert_eq!(viewport_scissor(rect, 2.0, 60, 70), Some((10, 20, 50, 50)));
+    }
+
+    #[test]
+    fn generated_scene_shader_validates_with_default_material_rules() {
+        let materials = MaterialRegistry::from_rules(&default_materials()).unwrap();
+        let source = compose_scene_shader(&materials);
+
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        assert!(source.contains("camera.time.x"));
+        assert!(source.contains("input.stroke_u"));
+        assert!(source.contains("input.position"));
+    }
+
+    #[test]
+    fn material_vertices_carry_birth_age_and_stroke_arc_coordinates() {
+        let materials = MaterialRegistry::from_rules(&default_materials()).unwrap();
+        let timeline = compile_source(
+            "POINT origin MATERIAL cyan\nBEGIN_STROKE line MATERIAL pulse\nFORWARD 10 OVER 2\nEND_STROKE\nWAIT 1",
+        )
+        .unwrap();
+        let state = evaluate(&timeline, 2.0);
+        let vertices = build_scene_vertices(&state, &Camera::default(), &[], &materials, 2.0);
+
+        assert!(vertices.iter().any(|vertex| {
+            vertex[9] == 0.0 && (vertex[3] - 2.0).abs() < 0.0001 && vertex[4] == 0.0
+        }));
+        assert!(vertices.iter().any(|vertex| {
+            vertex[9] == 2.0 && vertex[3].abs() < 0.0001 && (vertex[4] - 1.0).abs() < 0.0001
+        }));
     }
 }
 
@@ -118,12 +164,16 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     egui_renderer: EguiRenderer,
     scene_pipeline: wgpu::RenderPipeline,
+    scene_pipeline_layout: wgpu::PipelineLayout,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    active_materials: MaterialRegistry,
+    material_signature: String,
+    failed_material_signature: Option<String>,
 }
 
 impl Renderer {
-    pub fn new(window: Arc<Window>) -> Result<Self, String> {
+    pub fn new(window: Arc<Window>, materials: &MaterialRegistry) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             ..Default::default()
@@ -172,7 +222,7 @@ impl Renderer {
                 label: Some("Wisp camera bind group layout"),
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -181,12 +231,9 @@ impl Renderer {
                     count: None,
                 }],
             });
-        let camera = Camera::default();
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Wisp camera uniform"),
-            contents: bytemuck::cast_slice(
-                &camera.view_projection(1.0, glam::Vec2::ONE).to_cols_array(),
-            ),
+            contents: bytemuck::cast_slice(&[0.0_f32; 20]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -197,51 +244,15 @@ impl Renderer {
                 resource: camera_buffer.as_entire_binding(),
             }],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Wisp scene shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("../shaders/scene.wgsl"))),
-        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Wisp scene pipeline layout"),
             bind_group_layouts: &[&camera_bind_group_layout],
             push_constant_ranges: &[],
         });
-        let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Wisp 3D scene pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vertex_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<[f32; 7]>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &VERTEX_ATTRIBUTES,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fragment_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        });
+        let material_signature = materials.signature();
+        let shader_source = compose_scene_shader(materials);
+        let scene_pipeline =
+            create_scene_pipeline(&device, &pipeline_layout, surface_format, &shader_source)?;
 
         Ok(Self {
             surface,
@@ -250,8 +261,12 @@ impl Renderer {
             config,
             egui_renderer,
             scene_pipeline,
+            scene_pipeline_layout: pipeline_layout,
             camera_buffer,
             camera_bind_group,
+            active_materials: materials.clone(),
+            material_signature,
+            failed_material_signature: None,
         })
     }
 
@@ -270,10 +285,36 @@ impl Renderer {
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
         scene: &SceneState,
+        scene_time: f32,
         camera: &Camera,
         viewport: egui::Rect,
         hidden_layers: &[String],
+        materials: &MaterialRegistry,
     ) -> Result<(), wgpu::SurfaceError> {
+        let requested_signature = materials.signature();
+        if requested_signature != self.material_signature
+            && self.failed_material_signature.as_ref() != Some(&requested_signature)
+        {
+            let shader_source = compose_scene_shader(materials);
+            match create_scene_pipeline(
+                &self.device,
+                &self.scene_pipeline_layout,
+                self.config.format,
+                &shader_source,
+            ) {
+                Ok(pipeline) => {
+                    self.scene_pipeline = pipeline;
+                    self.active_materials = materials.clone();
+                    self.material_signature = requested_signature;
+                    self.failed_material_signature = None;
+                }
+                Err(error) => {
+                    eprintln!("Material pipeline was not updated: {error}");
+                    self.failed_material_signature = Some(requested_signature);
+                }
+            }
+        }
+
         for (id, image_delta) in &textures_delta.set {
             self.egui_renderer
                 .update_texture(&self.device, &self.queue, *id, image_delta);
@@ -318,9 +359,21 @@ impl Renderer {
             let matrix = camera
                 .view_projection(aspect_ratio, glam::Vec2::new(width as f32, height as f32))
                 .to_cols_array();
-            self.queue
-                .write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&matrix));
-            let vertices = build_scene_vertices(scene, camera, hidden_layers);
+            let mut camera_uniform = [0.0_f32; 20];
+            camera_uniform[..16].copy_from_slice(&matrix);
+            camera_uniform[16] = scene_time;
+            self.queue.write_buffer(
+                &self.camera_buffer,
+                0,
+                bytemuck::cast_slice(&camera_uniform),
+            );
+            let vertices = build_scene_vertices(
+                scene,
+                camera,
+                hidden_layers,
+                &self.active_materials,
+                scene_time,
+            );
             if !vertices.is_empty() {
                 let vertex_buffer =
                     self.device
@@ -413,8 +466,15 @@ fn build_scene_vertices(
     scene: &SceneState,
     camera: &Camera,
     hidden_layers: &[String],
-) -> Vec<[f32; 7]> {
+    materials: &MaterialRegistry,
+    scene_time: f32,
+) -> Vec<[f32; 10]> {
     let mut vertices = Vec::new();
+    let material_ids: HashMap<&str, f32> = materials
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| (name, index as f32))
+        .collect();
     let grid_color = [0.54, 0.54, 0.54, 1.0];
     for offset in -GRID_EXTENT..=GRID_EXTENT {
         let value = offset as f32;
@@ -425,6 +485,9 @@ fn build_scene_vertices(
             0.012,
             grid_color,
             camera,
+            0.0,
+            0.0,
+            -1.0,
         );
         append_segment(
             &mut vertices,
@@ -433,6 +496,9 @@ fn build_scene_vertices(
             0.012,
             grid_color,
             camera,
+            0.0,
+            0.0,
+            -1.0,
         );
     }
 
@@ -440,7 +506,11 @@ fn build_scene_vertices(
         if hidden_layers.iter().any(|layer| layer == &stroke.layer) {
             continue;
         }
-        let material = material_color(&stroke.material);
+        let material_id = material_ids
+            .get(stroke.material.as_str())
+            .copied()
+            .unwrap_or(-1.0);
+        let color = material_color(&stroke.material);
         for pair in stroke.vertices.windows(2) {
             append_segment(
                 &mut vertices,
@@ -449,14 +519,22 @@ fn build_scene_vertices(
                 0.12,
                 [0.18, 0.0, 0.0, 0.65],
                 camera,
+                0.0,
+                0.0,
+                -1.0,
             );
-            append_segment(
+            append_segment_with_inputs(
                 &mut vertices,
                 pair[0].position,
                 pair[1].position,
                 0.07,
-                material,
+                color,
                 camera,
+                (scene_time - pair[0].birth).max(0.0),
+                (scene_time - pair[1].birth).max(0.0),
+                pair[0].stroke_u,
+                pair[1].stroke_u,
+                material_id,
             );
         }
     }
@@ -469,6 +547,9 @@ fn build_scene_vertices(
             0.045,
             [0.093, 0.497, 0.922, 0.55],
             camera,
+            0.0,
+            0.0,
+            -1.0,
         );
     }
 
@@ -482,6 +563,9 @@ fn build_scene_vertices(
             0.24,
             [0.94, 0.94, 0.94, 1.0],
             camera,
+            0.0,
+            0.0,
+            -1.0,
         );
         append_circle(
             &mut vertices,
@@ -489,13 +573,23 @@ fn build_scene_vertices(
             0.20,
             [0.18, 0.0, 0.0, 1.0],
             camera,
+            0.0,
+            0.0,
+            -1.0,
         );
-        append_circle(
+        let material_id = material_ids
+            .get(point.material.as_str())
+            .copied()
+            .unwrap_or(-1.0);
+        append_circle_with_inputs(
             &mut vertices,
             point.position,
             0.14,
             material_color(&point.material),
             camera,
+            (scene_time - point.birth).max(0.0),
+            0.0,
+            material_id,
         );
     }
 
@@ -505,6 +599,9 @@ fn build_scene_vertices(
         0.29,
         [0.093, 0.497, 0.922, 0.24],
         camera,
+        0.0,
+        0.0,
+        -1.0,
     );
     append_circle(
         &mut vertices,
@@ -512,6 +609,9 @@ fn build_scene_vertices(
         0.22,
         [0.18, 0.0, 0.0, 1.0],
         camera,
+        0.0,
+        0.0,
+        -1.0,
     );
     append_circle(
         &mut vertices,
@@ -519,17 +619,51 @@ fn build_scene_vertices(
         0.15,
         [0.093, 0.497, 0.922, 1.0],
         camera,
+        0.0,
+        0.0,
+        -1.0,
     );
     vertices
 }
 
 fn append_segment(
-    vertices: &mut Vec<[f32; 7]>,
+    vertices: &mut Vec<[f32; 10]>,
     start: Vec3,
     end: Vec3,
     half_width: f32,
     color: [f32; 4],
     camera: &Camera,
+    age: f32,
+    stroke_u: f32,
+    material_id: f32,
+) {
+    append_segment_with_inputs(
+        vertices,
+        start,
+        end,
+        half_width,
+        color,
+        camera,
+        age,
+        age,
+        stroke_u,
+        stroke_u,
+        material_id,
+    );
+}
+
+fn append_segment_with_inputs(
+    vertices: &mut Vec<[f32; 10]>,
+    start: Vec3,
+    end: Vec3,
+    half_width: f32,
+    color: [f32; 4],
+    camera: &Camera,
+    start_age: f32,
+    end_age: f32,
+    start_u: f32,
+    end_u: f32,
+    material_id: f32,
 ) {
     let direction = (end - start).normalize_or_zero();
     if direction == Vec3::ZERO {
@@ -541,16 +675,55 @@ fn append_segment(
     } else {
         side
     } * half_width;
-    append_triangle(vertices, start - side, start + side, end - side, color);
-    append_triangle(vertices, end - side, start + side, end + side, color);
+    append_triangle(
+        vertices,
+        [start - side, start + side, end - side],
+        color,
+        [start_age, start_age, end_age],
+        [start_u, start_u, end_u],
+        material_id,
+    );
+    append_triangle(
+        vertices,
+        [end - side, start + side, end + side],
+        color,
+        [end_age, start_age, end_age],
+        [end_u, start_u, end_u],
+        material_id,
+    );
 }
 
 fn append_circle(
-    vertices: &mut Vec<[f32; 7]>,
+    vertices: &mut Vec<[f32; 10]>,
     center: Vec3,
     radius: f32,
     color: [f32; 4],
     camera: &Camera,
+    age: f32,
+    stroke_u: f32,
+    material_id: f32,
+) {
+    append_circle_with_inputs(
+        vertices,
+        center,
+        radius,
+        color,
+        camera,
+        age,
+        stroke_u,
+        material_id,
+    );
+}
+
+fn append_circle_with_inputs(
+    vertices: &mut Vec<[f32; 10]>,
+    center: Vec3,
+    radius: f32,
+    color: [f32; 4],
+    camera: &Camera,
+    age: f32,
+    stroke_u: f32,
+    material_id: f32,
 ) {
     let right = camera.right();
     let up = camera.up();
@@ -559,16 +732,129 @@ fn append_circle(
         let second = std::f32::consts::TAU * (segment + 1) as f32 / CIRCLE_SEGMENTS as f32;
         let a = center + radius * (first.cos() * right + first.sin() * up);
         let b = center + radius * (second.cos() * right + second.sin() * up);
-        append_triangle(vertices, center, a, b, color);
+        append_triangle(
+            vertices,
+            [center, a, b],
+            color,
+            [age; 3],
+            [stroke_u; 3],
+            material_id,
+        );
     }
 }
 
-fn append_triangle(vertices: &mut Vec<[f32; 7]>, a: Vec3, b: Vec3, c: Vec3, color: [f32; 4]) {
-    for position in [a, b, c] {
+fn append_triangle(
+    vertices: &mut Vec<[f32; 10]>,
+    positions: [Vec3; 3],
+    color: [f32; 4],
+    ages: [f32; 3],
+    stroke_us: [f32; 3],
+    material_id: f32,
+) {
+    for index in 0..3 {
+        let position = positions[index];
         vertices.push([
-            position.x, position.y, position.z, color[0], color[1], color[2], color[3],
+            position.x,
+            position.y,
+            position.z,
+            ages[index],
+            stroke_us[index],
+            color[0],
+            color[1],
+            color[2],
+            color[3],
+            material_id,
         ]);
     }
+}
+
+fn compose_scene_shader(materials: &MaterialRegistry) -> String {
+    let mut functions = String::new();
+    let mut cases = String::new();
+    for (index, (_, material)) in materials.iter().enumerate() {
+        let function_name = format!("evaluate_material_{index}");
+        let function = material.wgsl_source.replacen(
+            "fn evaluate_material(",
+            &format!("fn {function_name}("),
+            1,
+        );
+        functions.push_str(&function);
+        cases.push_str(&format!(
+            "        case {index}u: {{ return {function_name}(time, age, stroke_u, position); }}\n"
+        ));
+    }
+    let dispatch = format!(
+        "fn evaluate_material_dispatch(material_id: u32, time: f32, age: f32, stroke_u: f32, position: vec3<f32>) -> MaterialResult {{\n    switch material_id {{\n{cases}        default: {{ return MaterialResult(vec3<f32>(0.0), 1.0); }}\n    }}\n}}\n"
+    );
+    include_str!("../shaders/scene.wgsl")
+        .replace("// MATERIAL_FUNCTIONS", &functions)
+        .replace("// MATERIAL_DISPATCH", &dispatch)
+}
+
+fn create_scene_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    source: &str,
+) -> Result<wgpu::RenderPipeline, String> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|error| {
+        format!(
+            "Generated scene WGSL is invalid: {}",
+            error.emit_to_string(source)
+        )
+    })?;
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|error| format!("Generated scene WGSL failed validation: {error}"))?;
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Wisp scene shader"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(source.to_string())),
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Wisp 3D scene pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vertex_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<[f32; 10]>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VERTEX_ATTRIBUTES,
+            }],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: "fragment_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    });
+    if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+        return Err(format!("WGPU rejected the material pipeline: {error}"));
+    }
+    Ok(pipeline)
 }
 
 fn material_color(name: &str) -> [f32; 4] {

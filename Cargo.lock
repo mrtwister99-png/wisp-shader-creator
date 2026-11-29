@@ -2417,6 +2417,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "glam",
+ "naga",
  "pollster",
  "serde",
  "serde_json",

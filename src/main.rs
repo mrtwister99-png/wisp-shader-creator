@@ -1,6 +1,6 @@
 use glam::Vec3;
-use std::sync::Arc;
 use std::time::Instant;
+use std::{collections::HashMap, sync::Arc};
 use winit::{
     application::ApplicationHandler,
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
@@ -8,6 +8,7 @@ use winit::{
     keyboard::PhysicalKey,
     window::{Window, WindowId},
 };
+use wisp_shader_creator::material::{MaterialDiagnostic, MaterialRegistry};
 use wisp_shader_creator::program::{
     remove_source_command, reorder_source_command, CameraSettings, Project,
 };
@@ -25,6 +26,9 @@ struct App {
     raw_input: egui::RawInput,
     project: Project,
     timeline: Timeline,
+    material_registry: MaterialRegistry,
+    material_drafts: HashMap<String, String>,
+    material_errors: HashMap<String, Vec<MaterialDiagnostic>>,
     camera: Camera,
     viewport_rect: Option<egui::Rect>,
     draft_source: String,
@@ -43,6 +47,13 @@ impl App {
     fn new() -> Self {
         let project = Project::late_spark();
         let timeline = compile_source(&project.source).expect("default project must compile");
+        let material_registry =
+            MaterialRegistry::from_rules(&project.materials).expect("default materials compile");
+        let material_drafts = project
+            .materials
+            .iter()
+            .map(|material| (material.name.clone(), material.source.clone()))
+            .collect();
         let draft_source = project.source.clone();
         Self {
             window: None,
@@ -51,6 +62,9 @@ impl App {
             raw_input: egui::RawInput::default(),
             project,
             timeline,
+            material_registry,
+            material_drafts,
+            material_errors: HashMap::new(),
             camera: Camera::default(),
             viewport_rect: None,
             draft_source,
@@ -71,11 +85,32 @@ impl App {
             self.project_io_error = Some(error);
             return;
         }
+        let material_registry = match MaterialRegistry::from_rules(&project.materials) {
+            Ok(registry) => registry,
+            Err(diagnostics) => {
+                self.project_io_error = Some(
+                    diagnostics
+                        .into_iter()
+                        .map(|diagnostic| diagnostic.message)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                return;
+            }
+        };
         match compile_source(&project.source) {
             Ok(timeline) => {
+                self.material_registry = material_registry;
                 self.timeline = timeline;
                 self.project = project;
                 self.draft_source = self.project.source.clone();
+                self.material_drafts = self
+                    .project
+                    .materials
+                    .iter()
+                    .map(|material| (material.name.clone(), material.source.clone()))
+                    .collect();
+                self.material_errors.clear();
                 self.source_draft_error = None;
                 self.project_io_error = None;
                 self.scene_time = 0.0;
@@ -299,7 +334,7 @@ impl ApplicationHandler for App {
             .with_title("Wisp Shader Creator")
             .with_inner_size(winit::dpi::LogicalSize::new(1280, 800));
         let window = Arc::new(event_loop.create_window(attributes).unwrap());
-        match Renderer::new(window.clone()) {
+        match Renderer::new(window.clone(), &self.material_registry) {
             Ok(renderer) => self.renderer = Some(renderer),
             Err(error) => {
                 eprintln!("Could not initialize Wisp graphics: {error}");
@@ -459,11 +494,13 @@ impl ApplicationHandler for App {
                         &full_output.textures_delta,
                         full_output.pixels_per_point,
                         &state,
+                        self.scene_time,
                         &self.camera,
                         self.viewport_rect.unwrap_or_else(|| {
                             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO)
                         }),
                         &hidden_layers,
+                        &self.material_registry,
                     ) {
                         match error {
                             wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
@@ -919,19 +956,32 @@ impl App {
                     .show(ui, |ui| {
                         for material in &mut self.project.materials {
                             ui.label(egui::RichText::new(&material.name).strong().color(BURGUNDY));
-                            let mut source = material.source.clone();
-                            let response = egui::TextEdit::multiline(&mut source)
+                            let name = material.name.clone();
+                            let draft = self
+                                .material_drafts
+                                .entry(name.clone())
+                                .or_insert_with(|| material.source.clone());
+                            let response = egui::TextEdit::multiline(draft)
                                 .font(egui::TextStyle::Monospace)
                                 .desired_rows(5)
                                 .show(ui);
                             if response.response.changed() {
-                                match wisp_shader_creator::material::compile_expression(&source) {
-                                    Ok(_) => material.source = source,
-                                    Err(error) => {
-                                        ui.label(
-                                            egui::RichText::new(error).color(egui::Color32::RED),
-                                        );
+                                match self.material_registry.update(&name, draft) {
+                                    Ok(()) => {
+                                        material.source.clone_from(draft);
+                                        self.material_errors.remove(&name);
                                     }
+                                    Err(diagnostics) => {
+                                        self.material_errors.insert(name.clone(), diagnostics);
+                                    }
+                                }
+                            }
+                            if let Some(diagnostics) = self.material_errors.get(&name) {
+                                for diagnostic in diagnostics {
+                                    ui.label(
+                                        egui::RichText::new(&diagnostic.message)
+                                            .color(egui::Color32::RED),
+                                    );
                                 }
                             }
                         }
