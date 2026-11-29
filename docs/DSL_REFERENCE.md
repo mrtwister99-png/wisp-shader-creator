@@ -3,8 +3,8 @@
 Parser je implementován v `src/dsl.rs` a vytváří vnořený AST včetně rozsahů
 zdroje a diagnostik s řádkem a sloupcem. Kompilátor timeline přijímá toto AST
 a vytváří deterministický model pohybů, objektů, vrstev a materiálových událostí.
-Ne všechny cílové vlastnosti editoru jsou už implementované; viz část
-[omezení aktuálního parseru](#omezení-aktuálního-parseru).
+Materiálová pravidla jsou samostatný omezený jazyk; nejsou součástí syntaxe
+příkazů v této části.
 
 ## Komentáře a zápis
 
@@ -97,14 +97,36 @@ Diagnostiky parseru i timeline uvádějí původní řádek a sloupec.
   nesmí skončit s otevřeným tahem.
 - Pohyb mimo tah mění pozici Wispa, ale nepřidává vrcholy do tahu.
 
-## Omezení aktuálního parseru
+## Jazyk materiálových pravidel
+
+Pravidla se upravují samostatně v inspektoru materiálů. Příklad pulzujícího
+pravidla:
+
+```text
+let phase = fract(stroke_u - time * 0.4);
+let distance = abs(phase - 0.5);
+let band = 1.0 - smoothstep(0.02, 0.12, distance);
+color = mix(vec3(0.03, 0.12, 0.22), vec3(1.0, 0.12, 0.72), band);
+emission = 0.35 + 2.5 * band;
+```
+
+Podporuje číselné literály, lokální `let`, závorky, unární znaménka,
+aritmetiku `+ - * /`, `vec3`, `abs`, `fract`, `smoothstep` a `mix`.
+Vstupní proměnné jsou `time: f32`, `age: f32`, `stroke_u: f32` a
+`position: vec3<f32>`. Každé pravidlo přiřadí `color` typu `vec3<f32>` a
+`emission` typu `f32`. Vygenerovaný WGSL se validuje pomocí Naga; invalidní
+pravidlo nenahradí poslední validní materiál.
+
+Pravidlo `pulse` pohybuje pásem po délce tahu. Změna znaménka u `time * 0.4`
+otočí směr postupu. Záměrně není dovoleno vkládat libovolný WGSL nebo
+nepovolené funkce. Materiálový zdroj je omezen na 16 KiB, 4 096 tokenů,
+256 statementů a hloubku výrazu 64.
+
+## Omezení a oddělení jazyků
 
 - `GOTO` uvnitř otevřeného tahu, vnořené tahy a `END_STROKE` bez otevřeného tahu
   parser odmítne s diagnostikou na zdrojové pozici.
-- Jména materiálů nejsou kontrolována proti definovaným pravidlům.
-- Výrazy materiálu zatím nejsou součástí tohoto DSL parseru ani vykreslovacího
-  pipeline.
-- Některé chyby jsou hlášeny jako text bez přesné pozice ve zdrojovém souboru.
-
-Tato reference popisuje aktuální přijímanou syntaxi, nikoli garanci kompletního
-chování cílové Phase 1.
+- DSL parser nekontroluje, zda každý název materiálu z příkazu existuje v
+  projektovém inspektoru; neznámý materiál není validní shader rule.
+- Materiálová syntaxe je oddělená od DSL a má vlastní limity zdroje, tokenů,
+  příkazů a hloubky výrazu.

@@ -1,3 +1,7 @@
+use crate::viewport::{
+    MAX_CAMERA_DISTANCE, MAX_CAMERA_PAN, MAX_CAMERA_PITCH, MAX_CAMERA_TARGET, MIN_CAMERA_DISTANCE,
+    MIN_CAMERA_PITCH,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,8 +51,24 @@ impl CameraSettings {
         if values.iter().any(|value| !value.is_finite()) {
             return Err("Project camera settings contain a non-finite value".to_string());
         }
-        if self.distance <= 0.0 {
-            return Err("Project camera distance must be positive".to_string());
+        if !(-std::f32::consts::PI..=std::f32::consts::PI).contains(&self.yaw) {
+            return Err("Project camera yaw is outside the supported range".to_string());
+        }
+        if !(MIN_CAMERA_PITCH..=MAX_CAMERA_PITCH).contains(&self.pitch) {
+            return Err("Project camera pitch is outside the supported range".to_string());
+        }
+        if !(MIN_CAMERA_DISTANCE..=MAX_CAMERA_DISTANCE).contains(&self.distance) {
+            return Err("Project camera distance is outside the supported range".to_string());
+        }
+        if self
+            .target
+            .iter()
+            .any(|value| value.abs() > MAX_CAMERA_TARGET)
+        {
+            return Err("Project camera target is outside the supported range".to_string());
+        }
+        if self.pan.iter().any(|value| value.abs() > MAX_CAMERA_PAN) {
+            return Err("Project camera pan is outside the supported range".to_string());
         }
         Ok(())
     }

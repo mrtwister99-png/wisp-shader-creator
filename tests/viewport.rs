@@ -38,3 +38,27 @@ fn camera_orbit_does_not_change_scene_coordinates() {
     assert_ne!(camera.position(), before);
     assert_eq!(scene_point, Vec3::new(1.25, -2.5, 3.75));
 }
+
+#[test]
+fn camera_orbit_and_pan_remain_within_persisted_limits() {
+    let mut camera = Camera::default();
+    camera.orbit(Vec2::new(1.0e8, 0.0));
+    camera.pan_screen(Vec2::new(1.0e9, -1.0e9), Vec2::new(1280.0, 800.0));
+
+    assert!((-std::f32::consts::PI..=std::f32::consts::PI).contains(&camera.yaw));
+    assert!(camera.pan.x.abs() <= 100_000.0);
+    assert!(camera.pan.y.abs() <= 100_000.0);
+}
+
+#[test]
+fn frame_drawing_rejects_unrenderable_world_targets_without_mutating_camera() {
+    let mut camera = Camera::default();
+    let previous = camera.clone();
+
+    assert!(!camera.frame_points(&[Vec3::splat(1.0e30)], 1.0));
+    assert!(!camera.frame_points(
+        &[Vec3::new(-1.0e10, 0.0, 0.0), Vec3::new(1.0e10, 0.0, 0.0),],
+        1.0,
+    ));
+    assert_eq!(camera, previous);
+}

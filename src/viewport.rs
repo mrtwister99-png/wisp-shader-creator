@@ -1,10 +1,12 @@
 use glam::{Mat4, Vec2, Vec3};
 
 const FIELD_OF_VIEW: f32 = 45.0_f32.to_radians();
-const MIN_CAMERA_DISTANCE: f32 = 0.5;
-const MAX_CAMERA_DISTANCE: f32 = 1000.0;
-const MIN_CAMERA_PITCH: f32 = -1.45;
-const MAX_CAMERA_PITCH: f32 = 1.45;
+pub const MIN_CAMERA_DISTANCE: f32 = 0.5;
+pub const MAX_CAMERA_DISTANCE: f32 = 1000.0;
+pub const MIN_CAMERA_PITCH: f32 = -1.45;
+pub const MAX_CAMERA_PITCH: f32 = 1.45;
+pub const MAX_CAMERA_TARGET: f32 = 1_000_000.0;
+pub const MAX_CAMERA_PAN: f32 = 100_000.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Camera {
@@ -29,7 +31,9 @@ impl Default for Camera {
 
 impl Camera {
     pub fn orbit(&mut self, delta: Vec2) {
-        self.yaw -= delta.x * 0.008;
+        self.yaw = (self.yaw - delta.x * 0.008 + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
         self.pitch = (self.pitch + delta.y * 0.008).clamp(MIN_CAMERA_PITCH, MAX_CAMERA_PITCH);
     }
 
@@ -40,7 +44,8 @@ impl Camera {
 
     pub fn pan_screen(&mut self, delta: Vec2, viewport_size: Vec2) {
         if viewport_size.x > 0.0 && viewport_size.y > 0.0 {
-            self.pan += delta;
+            self.pan =
+                (self.pan + delta).clamp(Vec2::splat(-MAX_CAMERA_PAN), Vec2::splat(MAX_CAMERA_PAN));
         }
     }
 
@@ -96,6 +101,13 @@ impl Camera {
         let Some((center, radius)) = fit_points(points) else {
             return false;
         };
+        if !center.is_finite()
+            || center.abs().max_element() > MAX_CAMERA_TARGET
+            || !radius.is_finite()
+            || radius > MAX_CAMERA_TARGET
+        {
+            return false;
+        }
         let aspect_ratio = if aspect_ratio.is_finite() && aspect_ratio > 0.0 {
             aspect_ratio
         } else {
