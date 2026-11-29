@@ -13,9 +13,8 @@ use wisp_shader_creator::program::{
 };
 use wisp_shader_creator::renderer::Renderer;
 use wisp_shader_creator::timeline::{compile_source, evaluate, Timeline};
-use wisp_shader_creator::viewport::fit_points;
+use wisp_shader_creator::viewport::Camera;
 
-const APP_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(222, 222, 222);
 const BURGUNDY: egui::Color32 = egui::Color32::from_rgb(92, 0, 0);
 const SKY_BLUE: egui::Color32 = egui::Color32::from_rgb(88, 187, 245);
 
@@ -26,6 +25,8 @@ struct App {
     raw_input: egui::RawInput,
     project: Project,
     timeline: Timeline,
+    camera: Camera,
+    viewport_rect: Option<egui::Rect>,
     draft_source: String,
     source_draft_error: Option<String>,
     project_io_error: Option<String>,
@@ -35,11 +36,6 @@ struct App {
     selected_tile: Option<usize>,
     last_frame: Instant,
     fps: f32,
-    camera_yaw: f32,
-    camera_pitch: f32,
-    camera_distance: f32,
-    camera_target: Vec3,
-    camera_pan: egui::Vec2,
     modifiers: egui::Modifiers,
 }
 
@@ -55,6 +51,8 @@ impl App {
             raw_input: egui::RawInput::default(),
             project,
             timeline,
+            camera: Camera::default(),
+            viewport_rect: None,
             draft_source,
             source_draft_error: None,
             project_io_error: None,
@@ -64,11 +62,6 @@ impl App {
             selected_tile: None,
             last_frame: Instant::now(),
             fps: 60.0,
-            camera_yaw: -0.75,
-            camera_pitch: 0.55,
-            camera_distance: 16.0,
-            camera_target: Vec3::ZERO,
-            camera_pan: egui::Vec2::ZERO,
             modifiers: egui::Modifiers::default(),
         }
     }
@@ -94,24 +87,24 @@ impl App {
 
     fn camera_settings(&self) -> CameraSettings {
         CameraSettings {
-            yaw: self.camera_yaw,
-            pitch: self.camera_pitch,
-            distance: self.camera_distance,
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            distance: self.camera.distance,
             target: [
-                self.camera_target.x,
-                self.camera_target.y,
-                self.camera_target.z,
+                self.camera.target.x,
+                self.camera.target.y,
+                self.camera.target.z,
             ],
-            pan: [self.camera_pan.x, self.camera_pan.y],
+            pan: [self.camera.pan.x, self.camera.pan.y],
         }
     }
 
     fn restore_camera(&mut self, camera: &CameraSettings) {
-        self.camera_yaw = camera.yaw;
-        self.camera_pitch = camera.pitch.clamp(-1.45, 1.45);
-        self.camera_distance = camera.distance.clamp(0.5, 1000.0);
-        self.camera_target = Vec3::new(camera.target[0], camera.target[1], camera.target[2]);
-        self.camera_pan = egui::vec2(camera.pan[0], camera.pan[1]);
+        self.camera.yaw = camera.yaw;
+        self.camera.pitch = camera.pitch.clamp(-1.45, 1.45);
+        self.camera.distance = camera.distance.clamp(0.5, 1000.0);
+        self.camera.target = Vec3::new(camera.target[0], camera.target[1], camera.target[2]);
+        self.camera.pan = glam::Vec2::new(camera.pan[0], camera.pan[1]);
     }
 
     fn reorder_tile(&mut self, from_line: usize, to_line: usize) {
@@ -257,11 +250,12 @@ impl App {
             points.push(movement.from);
             points.push(movement.to);
         }
-        if let Some((center, radius)) = fit_points(&points) {
-            self.camera_target = center;
-            self.camera_distance = radius * 1.2;
-            self.camera_pan = egui::Vec2::ZERO;
-        }
+        let aspect_ratio = self
+            .viewport_rect
+            .filter(|rect| rect.height() > 0.0)
+            .map(|rect| rect.width() / rect.height())
+            .unwrap_or(1.0);
+        self.camera.frame_points(&points, aspect_ratio);
     }
 
     fn try_source_edit(&mut self) {
@@ -452,10 +446,24 @@ impl ApplicationHandler for App {
                 let paint_jobs =
                     ui_context.tessellate(full_output.shapes, full_output.pixels_per_point);
                 if let Some(renderer) = &mut self.renderer {
+                    let state = evaluate(&self.timeline, self.scene_time);
+                    let hidden_layers: Vec<String> = self
+                        .project
+                        .layer_visibility
+                        .iter()
+                        .filter(|layer| !layer.visible)
+                        .map(|layer| layer.name.clone())
+                        .collect();
                     if let Err(error) = renderer.render(
                         &paint_jobs,
                         &full_output.textures_delta,
                         full_output.pixels_per_point,
+                        &state,
+                        &self.camera,
+                        self.viewport_rect.unwrap_or_else(|| {
+                            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO)
+                        }),
+                        &hidden_layers,
                     ) {
                         match error {
                             wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
@@ -860,38 +868,47 @@ impl App {
                 });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.set_min_size(ui.available_size());
-            let (viewport_rect, response) =
-                ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-            if response.dragged_by(egui::PointerButton::Primary) {
-                let delta = response.drag_delta();
-                self.camera_yaw -= delta.x * 0.008;
-                self.camera_pitch = (self.camera_pitch + delta.y * 0.008).clamp(-1.45, 1.45);
-            }
-            if response.dragged_by(egui::PointerButton::Secondary) {
-                let delta = response.drag_delta();
-                self.camera_pan += delta;
-            }
-            let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
-            if response.hovered() && scroll.abs() > 0.01 {
-                self.camera_distance = (self.camera_distance - scroll * 0.02).clamp(0.5, 1000.0);
-            }
-            let painter = ui.painter_at(viewport_rect);
-            painter.rect_filled(viewport_rect, 0.0, APP_BACKGROUND);
-            let state = evaluate(&self.timeline, self.scene_time);
-            self.draw_viewport(&painter, viewport_rect, &state);
-            let frame_rect = egui::Rect::from_min_size(
-                viewport_rect.right_top() + egui::vec2(-132.0, 12.0),
-                egui::vec2(120.0, 30.0),
-            );
-            if ui
-                .put(frame_rect, egui::Button::new("Frame drawing"))
-                .clicked()
-            {
-                self.frame_drawing();
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(egui::Color32::TRANSPARENT))
+            .show(ctx, |ui| {
+                ui.set_min_size(ui.available_size());
+                let (viewport_rect, response) =
+                    ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                self.viewport_rect = Some(viewport_rect);
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    let delta = ctx.input(|input| input.pointer.delta());
+                    self.camera.orbit(glam::Vec2::new(delta.x, delta.y));
+                }
+                if response.dragged_by(egui::PointerButton::Secondary) {
+                    let delta = ctx.input(|input| input.pointer.delta());
+                    self.camera.pan_screen(
+                        glam::Vec2::new(delta.x, delta.y),
+                        glam::Vec2::new(viewport_rect.width(), viewport_rect.height()),
+                    );
+                }
+                let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
+                if response.hovered() && scroll.abs() > 0.01 {
+                    self.camera.zoom(scroll);
+                }
+                let painter = ui.painter_at(viewport_rect);
+                painter.text(
+                    viewport_rect.left_top() + egui::vec2(12.0, 12.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{:.2} s", self.scene_time),
+                    egui::FontId::proportional(16.0),
+                    BURGUNDY,
+                );
+                let frame_rect = egui::Rect::from_min_size(
+                    viewport_rect.right_top() + egui::vec2(-132.0, 12.0),
+                    egui::vec2(120.0, 30.0),
+                );
+                if ui
+                    .put(frame_rect, egui::Button::new("Frame drawing"))
+                    .clicked()
+                {
+                    self.frame_drawing();
+                }
+            });
 
         egui::SidePanel::right("inspector")
             .resizable(true)
@@ -950,125 +967,6 @@ impl App {
                         }
                     });
             });
-    }
-
-    fn draw_viewport(
-        &mut self,
-        painter: &egui::Painter,
-        rect: egui::Rect,
-        state: &wisp_shader_creator::timeline::SceneState,
-    ) {
-        let center = rect.center();
-        let scale = rect.width().min(rect.height()) * 0.5 / self.camera_distance;
-        let sin_yaw = self.camera_yaw.sin();
-        let cos_yaw = self.camera_yaw.cos();
-        let sin_pitch = self.camera_pitch.sin();
-        let cos_pitch = self.camera_pitch.cos();
-
-        let project = |position: Vec3| {
-            let relative = position - self.camera_target;
-            let x = relative.x * cos_yaw - relative.y * sin_yaw;
-            let y = relative.x * sin_yaw + relative.y * cos_yaw;
-            let z = relative.z;
-            let screen_x = center.x + self.camera_pan.x + x * scale;
-            let screen_y = center.y + self.camera_pan.y + (z * cos_pitch - y * sin_pitch) * scale;
-            egui::pos2(screen_x, screen_y)
-        };
-
-        for grid in -8..=8 {
-            let value = grid as f32;
-            painter.line_segment(
-                [
-                    project(Vec3::new(value, -8.0, 0.0)),
-                    project(Vec3::new(value, 8.0, 0.0)),
-                ],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(190, 190, 190)),
-            );
-        }
-        for grid in -8..=8 {
-            let value = grid as f32;
-            painter.line_segment(
-                [
-                    project(Vec3::new(-8.0, value, 0.0)),
-                    project(Vec3::new(8.0, value, 0.0)),
-                ],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(190, 190, 190)),
-            );
-        }
-
-        for stroke in &state.strokes {
-            if !self
-                .project
-                .layer_visibility
-                .iter()
-                .find(|layer| layer.name == stroke.layer)
-                .map(|layer| layer.visible)
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let color = material_color(&stroke.material);
-            for pair in stroke.vertices.windows(2) {
-                let edge = egui::Stroke::new(5.0_f32, egui::Color32::from_black_alpha(80));
-                painter.line_segment([project(pair[0].position), project(pair[1].position)], edge);
-                painter.line_segment(
-                    [project(pair[0].position), project(pair[1].position)],
-                    egui::Stroke::new(3.0_f32, color),
-                );
-            }
-        }
-
-        for point in &state.points {
-            if point.material.is_empty() {
-                continue;
-            }
-            if !self
-                .project
-                .layer_visibility
-                .iter()
-                .find(|layer| layer.name == point.layer)
-                .map(|layer| layer.visible)
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let position = project(point.position);
-            painter.circle_filled(position, 7.5, BURGUNDY);
-            painter.circle_filled(position, 5.5, material_color(&point.material));
-            painter.circle_stroke(
-                position,
-                8.5,
-                egui::Stroke::new(1.5_f32, egui::Color32::from_gray(245)),
-            );
-        }
-
-        let wisp_position = project(state.wisp);
-        painter.circle_filled(wisp_position, 9.0, BURGUNDY);
-        painter.circle_filled(wisp_position, 5.5, SKY_BLUE);
-
-        painter.text(
-            rect.left_top() + egui::vec2(12.0, 12.0),
-            egui::Align2::LEFT_TOP,
-            format!("{:.2} s", self.scene_time),
-            egui::FontId::proportional(16.0),
-            BURGUNDY,
-        );
-
-        painter.text(
-            rect.right_top() + egui::vec2(-12.0, 12.0),
-            egui::Align2::RIGHT_TOP,
-            "Frame drawing",
-            egui::FontId::proportional(14.0),
-            BURGUNDY,
-        );
-    }
-}
-
-fn material_color(name: &str) -> egui::Color32 {
-    match name {
-        "pink" => egui::Color32::from_rgb(255, 20, 140),
-        "pulse" => egui::Color32::from_rgb(245, 30, 185),
-        _ => egui::Color32::from_rgb(20, 175, 230),
     }
 }
 
