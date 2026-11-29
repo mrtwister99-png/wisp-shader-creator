@@ -1,35 +1,68 @@
 # Wisp Shader Creator
 
-Native Rust visual shader and timeline editor.
+Nativní desktopový prototyp vizuálního editoru kreslicího kurzoru Wisp. Projekt
+je napsaný v Rustu a používá Winit, WGPU a egui.
 
-Drag a program tile onto another command to reorder it; moves that would make
-the program invalid are kept as a source draft with an error instead of
-replacing the last valid preview. A burgundy bar marks the insertion target.
-Select a tile and press **Alt+Up/Down** to move it or **Delete** to remove it;
-the shortcuts are ignored while the source editor has keyboard focus. Use
-**Frame drawing** in the viewport to fit the complete project path and center
-it in the camera. **Save** and **Load** preserve the camera angle, zoom, target,
-and pan together with the project.
+> **Stav: Phase 1 je rozpracovaná, ne dokončená.** Aplikace už má nativní
+> okno, editor zdrojového DSL, základní časovou osu, ukázkové programy a
+> ovládání kamery. Náhled je zatím 2D projekce vykreslená přes egui, nikoli
+> hotový 3D/WGSL renderer. Výrazy materiálů se do obrazu zatím nepromítají.
+> Podrobnosti: [stav fází](docs/FAZE_A_ROADMAP.md).
 
-## Run
+## Spuštění
+
+Po instalaci Rust toolchainu spusťte v kořeni projektu:
 
 ```powershell
 cargo run
 ```
 
-## Late Spark beginner walkthrough
+## Co prototyp umí
 
-1. Start with an empty project source.
-2. Add `LAYER` from the Layers palette and enter `ink`: source gains `LAYER ink`.
-3. Add `GOTO 0 0 8`: source gains `GOTO 0 0 8`; at 0.00 s the Wisp starts above the origin.
-4. Add `POINT` and set name `origin`, material `cyan`: source gains `POINT origin MATERIAL cyan`; at 0.00 s a cyan rimmed point is visible.
-5. Add `BEGIN_STROKE` with name `ribbon`, material `cyan`: it creates the ribbon.
-6. Add `DOWN`, distance `10`, duration `2.0`: source gains `DOWN 10 OVER 2`; at 0.25 s the ribbon is 1.25 units long and the Wisp is at Z 6.75.
-7. Add `END_STROKE`.
-8. Add `OFFSET` with `-1.5`, target `POINT origin`, material `pink`: source gains `OFFSET -1.5 SET POINT origin MATERIAL pink`; the resolved time is 0.50 s and the point changes while the Wisp continues.
-9. Add `AT` at `1.5`, target `STROKE ribbon`, material `pulse`: at 1.50 s the ribbon switches to the traveling pulse material.
-10. Add `WAIT` for `3`: the scene ends at 5.00 s.
+- Otevřít ukázky **The Late Spark** a **Neon Helix**.
+- Upravit podporovaný DSL v textovém editoru; platný text přepočítá náhled.
+- Vkládat několik přednastavených příkazů z palety.
+- Vybrat příkazový řádek, přesouvat jej přetažením nebo klávesami **Alt+↑/↓**
+  a smazat jej klávesou **Delete**. K dispozici jsou také tlačítka.
+- Přetahovat příkazy na jiný příkaz; burgundská čára ukazuje místo vložení.
+- Použít Play, Pause, Step, Reset, Instant, Follow End a posuvník času.
+- Skrýt/zobrazit vrstvy, otáčet a posouvat pohled, měnit zoom a použít
+  **Frame drawing**.
+- Uložit a načíst lokální projekt JSON včetně nastavení kamery.
 
-## Reversing Neon Helix light
+Přesné ovládání a omezení jsou v [uživatelském návodu](docs/UZIVATELSKY_NAVOD.md).
 
-Open Neon Helix, expand Material rules, select `pulse`, and change `time * 0.4` to `time * -0.4`. The same pulse rule will travel in the opposite direction along the helix without changing its geometry.
+## Příklady a DSL
+
+Programy The Late Spark a Neon Helix jsou uloženy jako výchozí editovatelné
+zdroje v aplikaci. Syntaxe, časové chování a aktuálně podporované příkazy jsou
+popsány v [referenci DSL](docs/DSL_REFERENCE.md).
+
+**Pozor:** paleta zatím vkládá přednastavené příkazy na konec programu. Neumí
+editovat jejich parametry v samostatných polích a nepokrývá celý DSL. Pro změnu
+hodnot použijte textový editor.
+
+## Dokumentace
+
+- [Uživatelský návod](docs/UZIVATELSKY_NAVOD.md) — ovládání, editace, časová
+  osa, projekty a současná omezení.
+- [Reference DSL](docs/DSL_REFERENCE.md) — gramatika, příkazy, časový model a
+  limity parseru.
+- [Architektura a stav](docs/ARCHITEKTURA_A_STAV.md) — moduly, tok dat a
+  rozdíly mezi prototypem a cílovým návrhem.
+- [Fáze a roadmapa](docs/FAZE_A_ROADMAP.md) — kde se projekt nachází vůči
+  plánovaným krokům.
+- [Vývoj a testy](docs/VYVOJ_A_TESTY.md) — závislosti, příkazy a testovací
+  pokrytí.
+
+## Ověření
+
+```powershell
+cargo fmt --check
+cargo check
+cargo test
+```
+
+Testy ověřují část časové osy, parsování ukázek, několik časových stavů,
+základní práci se zdrojovými řádky a round-trip dat kamery. Neověřují vizuálně
+chování okna ani kompletní cílové požadavky Phase 1.
