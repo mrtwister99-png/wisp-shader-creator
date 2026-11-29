@@ -1,4 +1,3 @@
-use egui_wgpu::{Renderer, ScreenDescriptor};
 use glam::Vec3;
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,6 +11,7 @@ use winit::{
 use wisp_shader_creator::program::{
     remove_source_command, reorder_source_command, CameraSettings, Project,
 };
+use wisp_shader_creator::renderer::Renderer;
 use wisp_shader_creator::timeline::{compile, evaluate, Timeline};
 use wisp_shader_creator::viewport::fit_points;
 
@@ -19,17 +19,9 @@ const APP_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(222, 222, 222);
 const BURGUNDY: egui::Color32 = egui::Color32::from_rgb(92, 0, 0);
 const SKY_BLUE: egui::Color32 = egui::Color32::from_rgb(88, 187, 245);
 
-struct Graphics {
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    renderer: Renderer,
-}
-
 struct App {
     window: Option<Arc<Window>>,
-    graphics: Option<Graphics>,
+    renderer: Option<Renderer>,
     context: egui::Context,
     raw_input: egui::RawInput,
     project: Project,
@@ -58,7 +50,7 @@ impl App {
         let draft_source = project.source.clone();
         Self {
             window: None,
-            graphics: None,
+            renderer: None,
             context: egui::Context::default(),
             raw_input: egui::RawInput::default(),
             project,
@@ -313,48 +305,14 @@ impl ApplicationHandler for App {
             .with_title("Wisp Shader Creator")
             .with_inner_size(winit::dpi::LogicalSize::new(1280, 800));
         let window = Arc::new(event_loop.create_window(attributes).unwrap());
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
-        let surface = instance.create_surface(window.clone()).unwrap();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                required_limits: wgpu::Limits::default(),
-                required_features: wgpu::Features::empty(),
-                label: Some("Wisp device"),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .unwrap();
-        let size = window.inner_size();
-        let surface_format = surface.get_capabilities(&adapter).formats[0];
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: surface_format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: Vec::new(),
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &config);
-        let renderer = Renderer::new(&device, surface_format, None, 1, false);
-        self.graphics = Some(Graphics {
-            surface,
-            device,
-            queue,
-            config,
-            renderer,
-        });
+        match Renderer::new(window.clone()) {
+            Ok(renderer) => self.renderer = Some(renderer),
+            Err(error) => {
+                eprintln!("Could not initialize Wisp graphics: {error}");
+                event_loop.exit();
+                return;
+            }
+        }
         self.window = Some(window);
     }
 
@@ -367,13 +325,9 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                if let (Some(window), Some(graphics)) = (&self.window, &mut self.graphics) {
+                if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
                     if size.width > 0 && size.height > 0 {
-                        graphics.config.width = size.width;
-                        graphics.config.height = size.height;
-                        graphics
-                            .surface
-                            .configure(&graphics.device, &graphics.config);
+                        renderer.resize(size);
                     }
                     let scale = window.scale_factor() as f32;
                     self.context.set_pixels_per_point(scale);
@@ -497,106 +451,27 @@ impl ApplicationHandler for App {
 
                 let paint_jobs =
                     ui_context.tessellate(full_output.shapes, full_output.pixels_per_point);
-                if let Some(graphics) = &mut self.graphics {
-                    for (id, image_delta) in &full_output.textures_delta.set {
-                        graphics.renderer.update_texture(
-                            &graphics.device,
-                            &graphics.queue,
-                            *id,
-                            image_delta,
-                        );
-                    }
-                    for id in &full_output.textures_delta.free {
-                        graphics.renderer.free_texture(id);
-                    }
-
-                    let frame = match graphics.surface.get_current_texture() {
-                        Ok(frame) => frame,
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                            graphics
-                                .surface
-                                .configure(&graphics.device, &graphics.config);
-                            return;
-                        }
-                        Err(error) => {
-                            eprintln!("Surface error: {error}");
-                            return;
-                        }
-                    };
-                    let view = frame
-                        .texture
-                        .create_view(&wgpu::TextureViewDescriptor::default());
-                    let mut encoder =
-                        graphics
-                            .device
-                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("Wisp encoder"),
-                            });
-                    {
-                        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("Clear"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &view,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                                        r: 222.0 / 255.0,
-                                        g: 222.0 / 255.0,
-                                        b: 222.0 / 255.0,
-                                        a: 1.0,
-                                    }),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                        });
-                    }
-                    let mut encoder = encoder;
-                    graphics.renderer.update_buffers(
-                        &graphics.device,
-                        &graphics.queue,
-                        &mut encoder,
+                if let Some(renderer) = &mut self.renderer {
+                    if let Err(error) = renderer.render(
                         &paint_jobs,
-                        &ScreenDescriptor {
-                            size_in_pixels: [graphics.config.width, graphics.config.height],
-                            pixels_per_point: full_output.pixels_per_point,
-                        },
-                    );
-                    let mut render_pass = encoder
-                        .begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("Egui"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &view,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                        })
-                        .forget_lifetime();
-                    render_pass.set_scissor_rect(
-                        0,
-                        0,
-                        graphics.config.width,
-                        graphics.config.height,
-                    );
-                    graphics.renderer.render(
-                        &mut render_pass,
-                        &paint_jobs,
-                        &ScreenDescriptor {
-                            size_in_pixels: [graphics.config.width, graphics.config.height],
-                            pixels_per_point: full_output.pixels_per_point,
-                        },
-                    );
-                    drop(render_pass);
-                    graphics.queue.submit(Some(encoder.finish()));
-                    frame.present();
+                        &full_output.textures_delta,
+                        full_output.pixels_per_point,
+                    ) {
+                        match error {
+                            wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                                if let Some(window) = &self.window {
+                                    renderer.resize(window.inner_size());
+                                }
+                            }
+                            wgpu::SurfaceError::Timeout => {
+                                eprintln!("WGPU surface timed out while rendering");
+                            }
+                            wgpu::SurfaceError::OutOfMemory => {
+                                eprintln!("WGPU ran out of memory while rendering");
+                                event_loop.exit();
+                            }
+                        }
+                    }
                 }
                 let _ = self.window.as_ref().unwrap().request_redraw();
             }
