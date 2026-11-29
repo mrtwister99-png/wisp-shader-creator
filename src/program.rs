@@ -1,4 +1,3 @@
-// Implemented in the red-green cycle.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -8,6 +7,51 @@ pub struct Project {
     pub source: String,
     pub materials: Vec<crate::material::MaterialRule>,
     pub layer_visibility: Vec<LayerVisibility>,
+    #[serde(default)]
+    pub camera: CameraSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraSettings {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub target: [f32; 3],
+    pub pan: [f32; 2],
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self {
+            yaw: -0.75,
+            pitch: 0.55,
+            distance: 16.0,
+            target: [0.0; 3],
+            pan: [0.0; 2],
+        }
+    }
+}
+
+impl CameraSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        let values = [
+            self.yaw,
+            self.pitch,
+            self.distance,
+            self.target[0],
+            self.target[1],
+            self.target[2],
+            self.pan[0],
+            self.pan[1],
+        ];
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err("Project camera settings contain a non-finite value".to_string());
+        }
+        if self.distance <= 0.0 {
+            return Err("Project camera distance must be positive".to_string());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +95,24 @@ pub fn reorder_source_command(
     Ok(reordered)
 }
 
+pub fn remove_source_command(source: &str, line_index: usize) -> Result<String, String> {
+    let has_trailing_newline = source.ends_with('\n');
+    let mut lines: Vec<String> = source.lines().map(str::to_owned).collect();
+    let Some(line) = lines.get(line_index) else {
+        return Err("Tile position is outside the source".to_string());
+    };
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+        return Err("Only command tiles can be deleted".to_string());
+    }
+    lines.remove(line_index);
+    let mut source = lines.join("\n");
+    if has_trailing_newline && !source.is_empty() {
+        source.push('\n');
+    }
+    Ok(source)
+}
+
 impl Project {
     pub fn late_spark() -> Self {
         Self {
@@ -79,6 +141,7 @@ WAIT 3
                 name: "ink".to_string(),
                 visible: true,
             }],
+            camera: CameraSettings::default(),
         }
     }
 
@@ -103,6 +166,7 @@ WAIT 2
                 name: "helix".to_string(),
                 visible: true,
             }],
+            camera: CameraSettings::default(),
         }
     }
 }

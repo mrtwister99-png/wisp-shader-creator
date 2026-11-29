@@ -9,7 +9,9 @@ use winit::{
     keyboard::PhysicalKey,
     window::{Window, WindowId},
 };
-use wisp_shader_creator::program::{reorder_source_command, Project};
+use wisp_shader_creator::program::{
+    remove_source_command, reorder_source_command, CameraSettings, Project,
+};
 use wisp_shader_creator::timeline::{compile, evaluate, Timeline};
 use wisp_shader_creator::viewport::fit_points;
 
@@ -34,6 +36,7 @@ struct App {
     timeline: Timeline,
     draft_source: String,
     source_draft_error: Option<String>,
+    project_io_error: Option<String>,
     scene_time: f32,
     playing: bool,
     follow_end: bool,
@@ -45,6 +48,7 @@ struct App {
     camera_distance: f32,
     camera_target: Vec3,
     camera_pan: egui::Vec2,
+    modifiers: egui::Modifiers,
 }
 
 impl App {
@@ -61,6 +65,7 @@ impl App {
             timeline,
             draft_source,
             source_draft_error: None,
+            project_io_error: None,
             scene_time: 0.0,
             playing: false,
             follow_end: false,
@@ -72,21 +77,49 @@ impl App {
             camera_distance: 16.0,
             camera_target: Vec3::ZERO,
             camera_pan: egui::Vec2::ZERO,
+            modifiers: egui::Modifiers::default(),
         }
     }
 
     fn set_project(&mut self, project: Project) {
+        if let Err(error) = project.camera.validate() {
+            self.project_io_error = Some(error);
+            return;
+        }
         match compile(&project.source) {
             Ok(timeline) => {
                 self.timeline = timeline;
                 self.project = project;
                 self.draft_source = self.project.source.clone();
                 self.source_draft_error = None;
+                self.project_io_error = None;
                 self.scene_time = 0.0;
                 self.frame_drawing();
             }
             Err(error) => self.source_draft_error = Some(error),
         }
+    }
+
+    fn camera_settings(&self) -> CameraSettings {
+        CameraSettings {
+            yaw: self.camera_yaw,
+            pitch: self.camera_pitch,
+            distance: self.camera_distance,
+            target: [
+                self.camera_target.x,
+                self.camera_target.y,
+                self.camera_target.z,
+            ],
+            pan: [self.camera_pan.x, self.camera_pan.y],
+        }
+    }
+
+    fn restore_camera(&mut self, camera: &CameraSettings) {
+        self.camera_yaw = camera.yaw;
+        self.camera_pitch = camera.pitch.clamp(-1.45, 1.45);
+        self.camera_distance = camera.distance.clamp(0.5, 1000.0);
+        self.camera_target = Vec3::new(camera.target[0], camera.target[1], camera.target[2]);
+        self.camera_pan = egui::vec2(camera.pan[0], camera.pan[1]);
     }
 
     fn reorder_tile(&mut self, from_line: usize, to_line: usize) {
@@ -116,6 +149,108 @@ impl App {
             Err(error) => {
                 self.draft_source = candidate;
                 self.source_draft_error = Some(error);
+            }
+        }
+    }
+
+    fn delete_tile(&mut self, line_index: usize) {
+        if self.source_draft_error.is_some() {
+            return;
+        }
+        let candidate = match remove_source_command(&self.project.source, line_index) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                self.source_draft_error = Some(error);
+                return;
+            }
+        };
+        match compile(&candidate) {
+            Ok(timeline) => {
+                let keep_time = self.scene_time.min(timeline.scene_end());
+                self.project.source = candidate.clone();
+                self.draft_source = candidate;
+                self.timeline = timeline;
+                self.scene_time = if self.follow_end && !self.playing {
+                    self.timeline.scene_end()
+                } else {
+                    keep_time
+                };
+                let source_lines: Vec<&str> = self.project.source.lines().collect();
+                self.selected_tile = source_lines
+                    .iter()
+                    .enumerate()
+                    .skip(line_index)
+                    .find(|(_, line)| {
+                        let line = line.trim();
+                        !line.is_empty() && !line.starts_with('#') && !line.starts_with("//")
+                    })
+                    .map(|(index, _)| index)
+                    .or_else(|| {
+                        source_lines
+                            .iter()
+                            .enumerate()
+                            .take(line_index)
+                            .rev()
+                            .find(|(_, line)| {
+                                let line = line.trim();
+                                !line.is_empty()
+                                    && !line.starts_with('#')
+                                    && !line.starts_with("//")
+                            })
+                            .map(|(index, _)| index)
+                    });
+            }
+            Err(error) => {
+                self.draft_source = candidate;
+                self.source_draft_error = Some(error);
+            }
+        }
+    }
+
+    fn handle_tile_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.source_draft_error.is_some() {
+            return;
+        }
+        let shortcuts = ctx.input(|input| {
+            (
+                input.modifiers.alt && input.key_pressed(egui::Key::ArrowUp),
+                input.modifiers.alt && input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::Delete),
+            )
+        });
+        let Some(selected) = self.selected_tile else {
+            return;
+        };
+        if shortcuts.0 || shortcuts.1 {
+            self.move_selected_tile(shortcuts.0);
+        } else if shortcuts.2 {
+            self.delete_tile(selected);
+        }
+    }
+
+    fn move_selected_tile(&mut self, upwards: bool) {
+        let Some(selected) = self.selected_tile else {
+            return;
+        };
+        let indices: Vec<usize> = self
+            .project
+            .source
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let line = line.trim();
+                (!line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))
+                    .then_some(index)
+            })
+            .collect();
+        if let Some(position) = indices.iter().position(|index| *index == selected) {
+            let target = if upwards {
+                position.checked_sub(1).map(|previous| indices[previous])
+            } else {
+                indices.get(position + 1).copied()
+            };
+            if let Some(target) = target {
+                self.reorder_tile(selected, target);
             }
         }
     }
@@ -272,7 +407,7 @@ impl ApplicationHandler for App {
                         .unwrap_or(egui::pos2(0.0, 0.0)),
                     button: egui_button,
                     pressed: state == ElementState::Pressed,
-                    modifiers: egui::Modifiers::default(),
+                    modifiers: self.modifiers,
                 });
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -282,37 +417,48 @@ impl ApplicationHandler for App {
                 };
                 self.raw_input.events.push(egui::Event::MouseWheel {
                     delta: egui::Vec2::new(x, y),
-                    modifiers: egui::Modifiers::default(),
+                    modifiers: self.modifiers,
                     unit: egui::MouseWheelUnit::Line,
                 });
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                let state = modifiers.state();
+                let ctrl = state.control_key();
+                self.modifiers = egui::Modifiers {
+                    alt: state.alt_key(),
+                    ctrl,
+                    shift: state.shift_key(),
+                    mac_cmd: false,
+                    command: ctrl,
+                };
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
-                    if let PhysicalKey::Code(code) = event.physical_key {
-                        use winit::keyboard::KeyCode;
-                        let key = match code {
-                            KeyCode::Backspace => Some(egui::Key::Backspace),
-                            KeyCode::Delete => Some(egui::Key::Delete),
-                            KeyCode::Enter => Some(egui::Key::Enter),
-                            KeyCode::ArrowLeft => Some(egui::Key::ArrowLeft),
-                            KeyCode::ArrowRight => Some(egui::Key::ArrowRight),
-                            KeyCode::ArrowUp => Some(egui::Key::ArrowUp),
-                            KeyCode::ArrowDown => Some(egui::Key::ArrowDown),
-                            KeyCode::Home => Some(egui::Key::Home),
-                            KeyCode::End => Some(egui::Key::End),
-                            KeyCode::Tab => Some(egui::Key::Tab),
-                            _ => None,
-                        };
-                        if let Some(key) = key {
-                            self.raw_input.events.push(egui::Event::Key {
-                                key,
-                                physical_key: None,
-                                pressed: true,
-                                repeat: event.repeat,
-                                modifiers: egui::Modifiers::default(),
-                            });
-                        }
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    use winit::keyboard::KeyCode;
+                    let key = match code {
+                        KeyCode::Backspace => Some(egui::Key::Backspace),
+                        KeyCode::Delete => Some(egui::Key::Delete),
+                        KeyCode::Enter => Some(egui::Key::Enter),
+                        KeyCode::ArrowLeft => Some(egui::Key::ArrowLeft),
+                        KeyCode::ArrowRight => Some(egui::Key::ArrowRight),
+                        KeyCode::ArrowUp => Some(egui::Key::ArrowUp),
+                        KeyCode::ArrowDown => Some(egui::Key::ArrowDown),
+                        KeyCode::Home => Some(egui::Key::Home),
+                        KeyCode::End => Some(egui::Key::End),
+                        KeyCode::Tab => Some(egui::Key::Tab),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        self.raw_input.events.push(egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: event.state == ElementState::Pressed,
+                            repeat: event.repeat,
+                            modifiers: self.modifiers,
+                        });
                     }
+                }
+                if event.state == ElementState::Pressed {
                     if let Some(text) = event.text {
                         self.raw_input
                             .events
@@ -467,6 +613,7 @@ impl ApplicationHandler for App {
 
 impl App {
     fn ui(&mut self, ctx: &egui::Context) {
+        self.handle_tile_shortcuts(ctx);
         egui::TopBottomPanel::top("title")
             .exact_height(38.0)
             .show(ctx, |ui| {
@@ -475,21 +622,47 @@ impl App {
                     ui.label(egui::RichText::new("Shader Creator").color(BURGUNDY));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Save").clicked() {
-                            if let Ok(json) = serde_json::to_string_pretty(&self.project) {
-                                let _ = std::fs::write("wisp-project.json", json);
+                            let mut project = self.project.clone();
+                            project.camera = self.camera_settings();
+                            match project
+                                .camera
+                                .validate()
+                                .and_then(|()| {
+                                    serde_json::to_string_pretty(&project)
+                                        .map_err(|error| error.to_string())
+                                })
+                                .and_then(|json| {
+                                    std::fs::write("wisp-project.json", json)
+                                        .map_err(|error| error.to_string())
+                                }) {
+                                Ok(()) => self.project_io_error = None,
+                                Err(error) => {
+                                    self.project_io_error =
+                                        Some(format!("Could not save project: {error}"));
+                                }
                             }
                         }
                         if ui.button("Load").clicked() {
-                            if let Ok(json) = std::fs::read_to_string("wisp-project.json") {
-                                if let Ok(project) = serde_json::from_str::<Project>(&json) {
-                                    self.set_project(project);
-                                } else {
-                                    self.source_draft_error =
-                                        Some("Unreadable project file".to_string());
+                            match std::fs::read_to_string("wisp-project.json") {
+                                Ok(json) => match serde_json::from_str::<Project>(&json) {
+                                    Ok(project) => {
+                                        let camera = project.camera.clone();
+                                        self.set_project(project);
+                                        if self.project_io_error.is_none()
+                                            && self.source_draft_error.is_none()
+                                        {
+                                            self.restore_camera(&camera);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        self.project_io_error =
+                                            Some(format!("Could not read project file: {error}"));
+                                    }
+                                },
+                                Err(error) => {
+                                    self.project_io_error =
+                                        Some(format!("Could not open project file: {error}"));
                                 }
-                            } else {
-                                self.source_draft_error =
-                                    Some("wisp-project.json is missing".to_string());
                             }
                         }
                     });
@@ -613,6 +786,20 @@ impl App {
 
                 ui.separator();
                 ui.label(egui::RichText::new("PROGRAM TILES").small().color(BURGUNDY));
+                ui.label(egui::RichText::new("Drag tiles · Alt+↑/↓ move · Delete removes").small());
+                ui.horizontal(|ui| {
+                    if ui.small_button("Move ↑").clicked() {
+                        self.move_selected_tile(true);
+                    }
+                    if ui.small_button("Move ↓").clicked() {
+                        self.move_selected_tile(false);
+                    }
+                    if ui.small_button("Delete").clicked() {
+                        if let Some(selected) = self.selected_tile {
+                            self.delete_tile(selected);
+                        }
+                    }
+                });
                 let lines: Vec<String> = self
                     .project
                     .source
@@ -650,6 +837,26 @@ impl App {
                                     )
                                 },
                             );
+                            let drop_from_line = response
+                                .response
+                                .dnd_hover_payload::<usize>()
+                                .filter(|from_line| **from_line != index)
+                                .map(|from_line| *from_line);
+                            if let Some(from_line) = drop_from_line {
+                                let rect = response.response.rect;
+                                let marker_y = if from_line < index {
+                                    rect.bottom()
+                                } else {
+                                    rect.top()
+                                };
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(rect.left(), marker_y),
+                                        egui::pos2(rect.right(), marker_y),
+                                    ],
+                                    egui::Stroke::new(3.0_f32, BURGUNDY),
+                                );
+                            }
                             if response.response.clicked() {
                                 self.selected_tile = Some(index);
                             }
@@ -674,6 +881,9 @@ impl App {
                         self.draft_source = self.project.source.clone();
                         self.source_draft_error = None;
                     }
+                }
+                if let Some(error) = &self.project_io_error {
+                    ui.label(egui::RichText::new(error).color(egui::Color32::DARK_RED));
                 }
                 let text_response = egui::TextEdit::multiline(&mut self.draft_source)
                     .font(egui::TextStyle::Monospace)
@@ -790,7 +1000,7 @@ impl App {
             }
             let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
             if response.hovered() && scroll.abs() > 0.01 {
-                self.camera_distance = (self.camera_distance - scroll * 0.02).clamp(5.0, 40.0);
+                self.camera_distance = (self.camera_distance - scroll * 0.02).clamp(0.5, 1000.0);
             }
             let painter = ui.painter_at(viewport_rect);
             painter.rect_filled(viewport_rect, 0.0, APP_BACKGROUND);

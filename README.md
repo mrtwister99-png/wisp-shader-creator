@@ -4,8 +4,12 @@ Native Rust visual shader and timeline editor.
 
 Drag a program tile onto another command to reorder it; moves that would make
 the program invalid are kept as a source draft with an error instead of
-replacing the last valid preview. Use **Frame drawing** in the viewport to fit
-the complete project path and center it in the camera.
+replacing the last valid preview. A burgundy bar marks the insertion target.
+Select a tile and press **Alt+Up/Down** to move it or **Delete** to remove it;
+the shortcuts are ignored while the source editor has keyboard focus. Use
+**Frame drawing** in the viewport to fit the complete project path and center
+it in the camera. **Save** and **Load** preserve the camera angle, zoom, target,
+and pan together with the project.
 
 ## Run
 
