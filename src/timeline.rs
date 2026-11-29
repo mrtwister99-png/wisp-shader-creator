@@ -1,9 +1,6 @@
+use crate::dsl::{self, MAX_EXPANSION, MAX_GEOMETRY, MAX_REPEAT};
 use glam::Vec3;
 use std::collections::HashMap;
-
-const MAX_REPEAT: usize = 10_000;
-const MAX_EXPANSION: usize = 100_000;
-const MAX_GEOMETRY: usize = 250_000;
 
 #[derive(Clone, Debug)]
 pub struct Movement {
@@ -170,6 +167,13 @@ fn parse_f32(text: &str, context: &str) -> Result<f32, String> {
 }
 
 pub fn compile(source: &str) -> Result<Timeline, String> {
+    dsl::parse(source).map_err(|diagnostics| {
+        diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
     let lines: Vec<&str> = source.lines().collect();
     let mut index = 0;
     let expanded = expand_repeat(&lines, &mut index).map_err(|error| format!("line ?: {error}"))?;
