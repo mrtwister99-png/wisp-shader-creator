@@ -12,7 +12,7 @@ use wisp_shader_creator::program::{
     remove_source_command, reorder_source_command, CameraSettings, Project,
 };
 use wisp_shader_creator::renderer::Renderer;
-use wisp_shader_creator::timeline::{compile, evaluate, Timeline};
+use wisp_shader_creator::timeline::{compile_source, evaluate, Timeline};
 use wisp_shader_creator::viewport::fit_points;
 
 const APP_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(222, 222, 222);
@@ -46,7 +46,7 @@ struct App {
 impl App {
     fn new() -> Self {
         let project = Project::late_spark();
-        let timeline = compile(&project.source).expect("default project must compile");
+        let timeline = compile_source(&project.source).expect("default project must compile");
         let draft_source = project.source.clone();
         Self {
             window: None,
@@ -78,7 +78,7 @@ impl App {
             self.project_io_error = Some(error);
             return;
         }
-        match compile(&project.source) {
+        match compile_source(&project.source) {
             Ok(timeline) => {
                 self.timeline = timeline;
                 self.project = project;
@@ -125,7 +125,7 @@ impl App {
                 return;
             }
         };
-        match compile(&candidate) {
+        match compile_source(&candidate) {
             Ok(timeline) => {
                 let time = self.scene_time.min(timeline.scene_end());
                 self.project.source = candidate.clone();
@@ -156,7 +156,7 @@ impl App {
                 return;
             }
         };
-        match compile(&candidate) {
+        match compile_source(&candidate) {
             Ok(timeline) => {
                 let keep_time = self.scene_time.min(timeline.scene_end());
                 self.project.source = candidate.clone();
@@ -265,7 +265,7 @@ impl App {
     }
 
     fn try_source_edit(&mut self) {
-        match compile(&self.draft_source) {
+        match compile_source(&self.draft_source) {
             Ok(timeline) => {
                 let keep_time = self.scene_time.min(timeline.scene_end());
                 self.timeline = timeline;

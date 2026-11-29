@@ -1,8 +1,8 @@
 # Reference jazyka Wisp DSL
 
 Parser je implementován v `src/dsl.rs` a vytváří vnořený AST včetně rozsahů
-zdroje a diagnostik s řádkem a sloupcem. Kompilátor timeline zatím převádí
-ověřený zdroj do modelu pohybů, objektů a materiálových událostí samostatně.
+zdroje a diagnostik s řádkem a sloupcem. Kompilátor timeline přijímá toto AST
+a vytváří deterministický model pohybů, objektů, vrstev a materiálových událostí.
 Ne všechny cílové vlastnosti editoru jsou už implementované; viz část
 [omezení aktuálního parseru](#omezení-aktuálního-parseru).
 
@@ -47,8 +47,13 @@ jako `REPEAT`; uzavírací `}` patří na samostatný řádek.
 - `POINT`, `LAYER`, `YAW`, `PITCH` a definice události samy kurzor neposouvají.
 - `AT 1.5 ...` určuje absolutní čas 1,5 s.
 - `OFFSET -1.5 ...` po pohybu končícím v čase 2 s znamená čas události 0,5 s.
-- Událost před časem nula nebo pro neexistující bod/tah způsobí chybu kompilace.
+- Událost před časem nula nebo před vznikem cílového objektu či vrstvy způsobí
+  chybu kompilace.
 - Události se vyhodnocují v čase a při shodě času v pořadí rozbaleného zdroje.
+- Při události vrstvy se změní pouze objekty vrstvy, které už v jejím čase
+  existovaly. Objekt vytvořený později si ponechá svůj původní materiál.
+- `GOTO` změní pozici Wispa okamžitě v čase kreslicího kurzoru; seekování před
+  a za příkazem proto vrací správnou pozici.
 - Konec scény je maximum konečného kreslicího času a nejpozdější události.
 
 Ukázka:
@@ -72,14 +77,14 @@ Při zpětném scrubbingu se materiálové události znovu vyhodnocují z počá
 
 - Počet opakování musí být od 1 do 10 000 a vnoření je omezeno na 64 úrovní.
 - Rozbalený program včetně příkazů `REPEAT` je omezen na 100 000 příkazů.
-- Součet vrcholů tahů a bodů je omezen na 250 000.
-- Každý pohyb uvnitř tahu se vzorkuje přibližně po 0,05 s, nejvýše 400
-  vzorků na jeden pohyb.
+- Odhadovaná geometrie bodů a tahů je omezena na 250 000 vrcholů.
+- Při pohybu uvnitř tahu se ukládá jeho koncový bod a při vyhodnocení se
+  dopočítá spojitý částečný segment přímo pro zvolený čas.
 
-Limity rozbalení a geometrie parser vyhodnotí bez vytvoření rozbaleného AST.
-Odhalení tahu je stále vzorkované, ne matematicky spojité. Diagnostiky parseru
-uvádějí původní řádek a sloupec; chyby vzniklé až při vyhodnocení timeline mohou
-stále odkazovat na rozbalené příkazy.
+Odhad geometrie používá pro délku pohybu rozpočet 20 vzorků za sekundu,
+omezený na 400 na příkaz. Částečný segment samotný se přesto vyhodnocuje
+spojitě. Limity rozbalení a geometrie parser ověří ještě před kompilací.
+Diagnostiky parseru i timeline uvádějí původní řádek a sloupec.
 
 ## Umístění objektů a vrstev
 
@@ -94,14 +99,8 @@ stále odkazovat na rozbalené příkazy.
 
 ## Omezení aktuálního parseru
 
-- Přesné časové přehrávání `GOTO` mezi pohyby není plně reprezentováno v
-  evaluátoru. `GOTO` funguje jako výchozí pozice v ukázkových programech;
-  scrubbing do mezer okolo pozdějšího `GOTO` nemusí ukázat správnou pozici.
 - `GOTO` uvnitř otevřeného tahu, vnořené tahy a `END_STROKE` bez otevřeného tahu
   parser odmítne s diagnostikou na zdrojové pozici.
-- Událost cílená na `LAYER` se aplikuje na všechny objekty této vrstvy
-  přítomné v modelu při vyhodnocení; přesná pravidla „jen objekty již
-  existující v okamžiku události“ nejsou kompletně vynucena.
 - Jména materiálů nejsou kontrolována proti definovaným pravidlům.
 - Výrazy materiálu zatím nejsou součástí tohoto DSL parseru ani vykreslovacího
   pipeline.
