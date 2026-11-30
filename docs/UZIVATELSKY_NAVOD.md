@@ -111,12 +111,93 @@ kompilátor, u opakované události počet spuštění a rozsah časů. U pohybu
 vidět rozsah času scény. U relativní události je vidět výpočet například
 `2,00 s − 1,50 s = čas scény 0,50 s`.
 
+## Psaní příkazy a Jsem Wispa
+
+Dvě tlačítka nahoře ve viewportu otevírají klávesové autorství:
+
+- **Psaní příkazy** zapne klávesy v běžném orbitovém pohledu.
+- **Jsem Wispa** vstoupí do první osoby, pozastaví přehrávání a postaví Wispa
+  na konec programu včetně orientace. Tlačítko **Zpět do editoru** (nebo Esc
+  v klidu) obnoví předchozí orbitovou kameru i stav přepínače Psaní příkazy.
+
+Klávesy se zachytávají jen tehdy, když je aktivní viewport a žádné textové pole
+nemá fokus. Ve zdrojovém kódu, v přejmenování, v inspektoru ani v dialogu se
+písmena, číslice, Tab, mezerník ani šipky nezachytávají. Mimo autorství zůstává
+Tab normální navigací fokusu a Ctrl/Cmd zkratky se nemění.
+
+Nová karta se vždy zapisuje na konec programu, dovnitř otevřeného tahu nebo
+dovnitř právě zaznamenávaného vzoru. Vybraná karta ani playhead časové osy
+vkládací místo nemění; aktuální cíl ukazuje popisek **Zápis:**.
+
+| Klávesa | Akce | Co se vloží |
+|---|---|---|
+| A / D | Otočit doleva / doprava | `YAW 15` / `YAW -15` |
+| ↑ / ↓ | Naklonit nahoru / dolů | `PITCH 15` / `PITCH -15` |
+| W | Letět dopředu | krátký stisk `FORWARD 1 OVER 1`, držení plynulý let |
+| O / L | Stoupat / klesat | `UP 1 OVER 1` / `DOWN 1 OVER 1`, vždy podle světové Z |
+| T | Přesun na souřadnice | dialog X/Y/Z s `GOTO`; uvnitř tahu se odmítne s vysvětlením |
+| Mezerník | Začít / ukončit tah | celá dvojice `BEGIN_STROKE … END_STROKE` |
+| Tab | Položit bod | `POINT` s jedinečným názvem a zvoleným materiálem |
+| X | Čekat | `WAIT` s výchozí dobou 1 s |
+| V | Vrstva | `LAYER` s existujícím nebo novým názvem |
+| R | Zaznamenat opakování | první stisk začne vzor, druhý otevře počet opakování |
+| M | Materiál v čase | formulář v režimu `V čase` → `AT` |
+| M, 1 | Materiál dříve | formulář v režimu `O … dříve`, kladná doba → záporný `OFFSET` |
+| M, 2 | Materiál později | formulář v režimu `O … později`, kladná doba → kladný `OFFSET` |
+| Esc | Zrušit | nejdřív dialog nebo vzor, z letu zpět do editoru |
+
+M a 1 nebo 2 nejsou současný akord: M otevře formulář hned a nabídne
+`V čase · 1 Dříve · 2 Později`. Jakmile má fokus textové pole, číslice se píšou
+normálně. Časová pole přijímají `1,5` i `1.5`; do zdroje se ukládá tečka.
+
+### Let v první osobě
+
+- Krátký stisk W, O nebo L (do 200 ms) vloží přesně jeden krok o jedné
+  jednotce za jednu sekundu. Delší držení letí rychlostí 1 jednotka scény za
+  sekundu a čas se měří od stisku, ne od konce prahu.
+- Držení bez zatáčení se uloží jako jeden pohyb, například dvousekundové W
+  vytvoří přibližně `FORWARD 2 OVER 2`, ne stovky karet.
+- Při zatáčení se let vzorkuje po 0,1 s scénického času. Vzniklé krátké
+  otočky a pohyby zachovají cestu před zatáčkou i po ní a celkovou dobu letu.
+- První stisknutá překladová klávesa vlastní pohyb až do uvolnění; současné
+  W+O tedy nepřidávají dvě překrývající se pohybové karty. Pravidlo je vidět
+  i v nápovědě ve viewportu.
+- Pravé tlačítko myši řídí samotného Wispa: tažení myši k sobě zvedá příď,
+  tlačení od sebe ji sklápí, pohyb doleva/doprava zatáčí. Bez W se Wisp otáčí
+  na místě, s W se zakřivuje skutečná dráha. Uvolnění tlačítka zachová poslední
+  směr a let pokračuje dál. Šipky zůstávají neinvertované.
+- Svislé natočení není nijak omezené, takže plná svislá smyčka je dosažitelná
+  i vzhůru nohama. Kamera první osoby ukazuje malý kříž, stav kreslení a stav
+  záznamu; vlastní neprůhledný marker Wispa se v první osobě nekreslí.
+
+### Vzor a opakování
+
+První R spustí transakční záznam vzoru. Zaznamenávají se pohyby, otočení,
+řízení myší i výslovná čekání; přesun, vrstvy, body, přepínání tahu a
+materiálové události jsou během záznamu odmítnuté s českým vysvětlením a vzor
+zůstane zachovaný. Druhý R otevře **Počet opakování**. Zadané číslo je celkový
+počet provedení: jeden předvedený průchod a číslo 12 znamená dvanáct průchodů,
+ne třináct. Do programu se vloží jediný editovatelný blok `REPEAT`; první
+průchod mimo něj nevzniká. Každý další průchod navazuje na polohu a orientaci
+předchozího, protože příkazy jsou relativní. Začne-li záznam uvnitř tahu,
+zůstane `REPEAT` uvnitř tohoto tahu a všechny průchody kreslí jednu stopu.
+Esc z dialogu počtu se vrátí k záznamu; zrušení záznamu zahodí jen rozpracovaný
+vzor a vrátí počáteční pózu.
+
+### Krátký příklad
+
+Mezerník zapne stopu → drž W a pravé tlačítko → táhni myš k sobě a vykresli
+smyčku → pusť W → Mezerník ukončí stopu.
+
 ## 3D viewport a kamera
 
 - Levé tažení v viewportu: orbit.
 - Pravé tažení: posun pohledu.
 - Kolečko: zoom.
 - **Zobrazit celou kresbu**: vystředí a přiblíží body, tahy a rozsah pohybů.
+- **Psaní příkazy** a **Jsem Wispa**: klávesové autorství a let v první osobě
+  (viz předchozí sekce). V první osobě pravé tlačítko nepohybuje kamerou, ale
+  řídí Wispa.
 
 Viewport vykresluje geometrii přes WGPU. Kamera je nezávislá na editaci zdroje;
 mění se pouze při ručním ovládání, Zobrazit celou kresbu nebo načtení projektu.
@@ -160,6 +241,10 @@ neznámá verze nebo nevalidní obsah se odmítne bez nahrazení otevřeného pr
   při vkládání samy nabízejí volný název.
 - Jazyk materiálů je záměrně omezený, není to libovolný WGSL editor.
 - Automatické testy nenahrazují ruční vizuální kontrolu v nativním okně.
+  Nativní okno nebylo v tomto prostředí ručně ověřeno; nikdo zde také ručně
+  neproletěl smyčku skutečnou myší a klávesnicí.
+- Záznam vzoru neobsahuje přesun, změnu vrstvy, nový bod, přepnutí tahu ani
+  materiálovou událost; tyto akce se během záznamu odmítnou.
   Nativní okno nebylo v tomto prostředí ručně ověřeno.
 
 Podporovaná syntaxe a limity jsou v [referenci DSL](DSL_REFERENCE.md).

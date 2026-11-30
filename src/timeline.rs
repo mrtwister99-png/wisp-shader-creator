@@ -5,6 +5,68 @@ use glam::{Quat, Vec3};
 
 pub use crate::dsl::TargetKind;
 
+/// Drawing pose of the Wisp: position plus the orientation used by `FORWARD`.
+/// The compiler and the live first-person flight use this one model, so a
+/// gesture and its replay cannot drift apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub position: Vec3,
+    pub heading: Vec3,
+    pub right: Vec3,
+}
+
+impl Default for Pose {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            heading: Vec3::Y,
+            right: Vec3::X,
+        }
+    }
+}
+
+impl Pose {
+    /// `YAW` rotates about world Z, so it turns the heading without tilting it.
+    pub fn yawed(self, degrees: f32) -> Self {
+        if !degrees.is_finite() || degrees == 0.0 {
+            return self;
+        }
+        let rotation = Quat::from_rotation_z(degrees.to_radians());
+        Self {
+            position: self.position,
+            heading: (rotation * self.heading).normalize(),
+            right: (rotation * self.right).normalize(),
+        }
+    }
+
+    /// `PITCH` rotates about the current right axis. It is intentionally not
+    /// clamped, so a full vertical loop is reachable.
+    pub fn pitched(self, degrees: f32) -> Self {
+        if !degrees.is_finite() || degrees == 0.0 {
+            return self;
+        }
+        let rotation = Quat::from_axis_angle(self.right, degrees.to_radians());
+        Self {
+            position: self.position,
+            heading: (rotation * self.heading).normalize(),
+            right: self.right,
+        }
+    }
+
+    /// `UP`/`DOWN` always follow world Z, even when the Wisp is upside down.
+    pub fn moved(self, direction: Direction, distance: f32) -> Self {
+        let step = match direction {
+            Direction::Forward => self.heading,
+            Direction::Up => Vec3::Z,
+            Direction::Down => -Vec3::Z,
+        };
+        Self {
+            position: self.position + step * distance,
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Movement {
     pub start: f32,
@@ -87,8 +149,15 @@ enum PositionAction {
 }
 
 #[derive(Clone, Debug)]
+struct PoseSample {
+    time: f32,
+    pose: Pose,
+}
+
+#[derive(Clone, Debug)]
 pub struct Timeline {
     end: f32,
+    poses: Vec<PoseSample>,
     points: Vec<Point>,
     strokes: Vec<Stroke>,
     movements: Vec<Movement>,
@@ -102,6 +171,40 @@ pub struct Timeline {
 impl Timeline {
     pub fn scene_end(&self) -> f32 {
         self.end
+    }
+
+    /// Drawing pose at a scene time. Orientation comes from the last rotation
+    /// command at or before the time; position is interpolated through the
+    /// active movement exactly as the rendered Wisp is.
+    pub fn pose_at(&self, time: f32) -> Pose {
+        let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+        let mut pose = Pose::default();
+        for sample in &self.poses {
+            if sample.time <= time {
+                pose = sample.pose;
+            } else {
+                break;
+            }
+        }
+        Pose {
+            position: position_at(self, time),
+            ..pose
+        }
+    }
+
+    /// Program cursor time of the last drawing command, used as the default
+    /// absolute time for a new `AT` event.
+    pub fn end_pose_time(&self) -> f32 {
+        self.poses.last().map(|sample| sample.time).unwrap_or(0.0)
+    }
+
+    /// Pose after every command: the end of the program's drawing, ignoring
+    /// later absolute `AT` events.
+    pub fn end_pose(&self) -> Pose {
+        self.poses
+            .last()
+            .map(|sample| sample.pose)
+            .unwrap_or_default()
     }
 
     pub fn movements(&self) -> &[Movement] {
@@ -193,6 +296,7 @@ struct Compiler {
     boundaries: Vec<f32>,
     layers: Vec<Layer>,
     timings: Vec<StatementTiming>,
+    poses: Vec<PoseSample>,
     expanded_order: usize,
     geometry_vertices: usize,
 }
@@ -219,6 +323,10 @@ impl Compiler {
                 order: 0,
             }],
             timings: Vec::new(),
+            poses: vec![PoseSample {
+                time: 0.0,
+                pose: Pose::default(),
+            }],
             expanded_order: 0,
             geometry_vertices: 0,
         }
@@ -425,6 +533,14 @@ impl Compiler {
                 cursor_after: self.cursor,
                 event_time,
             });
+            self.poses.push(PoseSample {
+                time: self.cursor,
+                pose: Pose {
+                    position: self.position,
+                    heading: self.heading,
+                    right: self.right,
+                },
+            });
         }
         Ok(())
     }
@@ -535,6 +651,7 @@ pub fn compile(program: &Program) -> Result<Timeline, Vec<Diagnostic>> {
 
     Ok(Timeline {
         end,
+        poses: compiler.poses,
         points: compiler.points,
         strokes: compiler.strokes,
         movements: compiler.movements,

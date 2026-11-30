@@ -27,7 +27,7 @@ cargo test --locked
 cargo run
 ```
 
-Aktuální stav fáze 2: všech 85 testů prochází (lib 6, main 15, dsl 6, editor
+Aktuální stav: všech 103 testů prochází (lib 10, main 24, authoring 5, dsl 6, editor
 15, editor_actions 8, material 6, renderer 1, timeline 23, viewport 5),
 `cargo fmt --all -- --check` i `cargo check --locked` jsou čisté a `cargo run`
 otevře nativní okno.
@@ -50,9 +50,15 @@ myší/klávesnicí ovládaný scénář.
   věk, stroke coordinates, filtrování vrstev a shader validation.
 - `tests/viewport.rs`: fit bounds, omezený zoom, render-safe meze kamery a
   nezměněné souřadnice scény.
+- `tests/authoring.rs`: plná svislá smyčka a shoda živé a přehrané cesty,
+  stejné příkazy při různých snímkových frekvencích, navazování průchodů
+  v `REPEAT`, relativní materiálové události a seek zpět k původnímu materiálu.
 - `tests/editor_actions.rs`: projekty obou ukázek, JSON round-trip, nastavení
   kamery a pomocné operace.
-- Unit tests v `src/main.rs`: zachování posledního AST u neplatného timeline
+- Unit tests v `src/main.rs`: bod versus tah, struktura zaznamenaného vzoru,
+  odmítnutý přesun uvnitř tahu, obnovení orbitové kamery, invertované řízení
+  myší, neinvertované šipky, vlastnictví první překladové klávesy, zrušení
+  rozpracovaného gesta, zachování posledního AST u neplatného timeline
   návrhu, Unicode source-span výběr, souřadnice kliknutí, timeline ruler,
   odmítnutí neplatného projektu/kamery, prázdný projekt a české formátování.
 - `tests/editor_actions.rs`: přesun příkazů bez ztráty řádků, mazání, JSON
@@ -65,6 +71,7 @@ myší/klávesnicí ovládaný scénář.
 
 ```text
 src/
+  authoring.rs klávesy, letová gesta, vzory a materiálové události
   dsl.rs       AST, parser, limity a zdrojové diagnostiky
   editor.rs    kanonický program, skupiny a AST-backed tile operations
   timeline.rs  kompilace, pořadí, resolved časy, vyhodnocení a seek
@@ -77,6 +84,7 @@ src/
 shaders/
   scene.wgsl   WGPU scene shader template
 tests/
+  authoring.rs
   dsl.rs
   editor.rs
   editor_actions.rs
@@ -106,8 +114,9 @@ zůstávají nezávislé na nativním okně. Pro změnu chování:
 3. `cargo test --locked`
 4. Krátký `cargo run` a ověření, že okno jde otevřít a zavřít.
 
-Ruční myší scénář (stavba Late Spark z dlaždic, seek na 0,50 s, zpětný
-scrubbing) zůstává samostatným krokem na cílovém počítači.
+Ruční scénář (stavba Late Spark z dlaždic, seek na 0,50 s, zpětný scrubbing,
+let v první osobě skutečnou myší a klávesnicí) zůstává samostatným krokem na
+cílovém počítači; automatický test vstupu se nepovažuje za ruční ověření.
 
 ## Projektový JSON
 

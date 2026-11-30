@@ -2,11 +2,12 @@
 
 ## Aktuální stav
 
-Projekt má hotovou **Phase 1 – nativní editor Wisp** i navazující **Fázi 2 –
-Wisp 1.1**. The Late Spark lze sestavit výhradně z dlaždic bez psaní DSL,
-rozhraní je české a inspektor pokrývá všechny příkazy jazyka. Poslední ověření
+Projekt má hotovou **Phase 1 – nativní editor Wisp**, **Fázi 2 – Wisp 1.1**
+i navazující autorskou **Fázi 3 – Wisp 1.2**. The Late Spark lze sestavit
+výhradně z dlaždic bez psaní DSL, rozhraní je české a inspektor pokrývá všechny
+příkazy jazyka. Poslední ověření
 proběhlo úspěšně: `cargo fmt --all -- --check`, `cargo check --locked` a
-`cargo test --locked` (85 testů, 0 selhalo). `cargo run` otevřel nativní okno a
+`cargo test --locked` (103 testů, 0 selhalo). `cargo run` otevřel nativní okno a
 šel čistě zavřít.
 
 Ruční myší průchod nativním oknem nebyl v tomto prostředí proveden. Nativní
@@ -40,17 +41,30 @@ všechny DPI, GPU a interakční scénáře.
 | **Vizuál** | Hotovo | Pozadí `#dedede`, burgundy `#5c0000`, sky blue `#58bbf5`; vnější prstenec bodu v barvě materiálu (0,34 vs wisp 0,29); počet viditelných bodů a tahů nezahrnuje skryté vrstvy. |
 | **Dokumentace** | Hotovo | Pravidlo českých textů ve `VYVOJ_A_TESTY.md`, walkthrough od `Nový projekt` v `README.md` a `UZIVATELSKY_NAVOD.md`. |
 
+## Fáze 3 – Wisp 1.2 (hotovo)
+
+| Oblast | Stav | Co je hotové |
+|---|---|---|
+| **Psaní příkazy** | Hotovo | Přepínač zapne klávesy jen v aktivním viewportu; mimo něj zůstává Tab, psaní i Ctrl/Cmd beze změny. Cíl zápisu ukazuje `Zápis: konec programu` nebo `Zápis: uvnitř tahu …`. |
+| **Klávesy** | Hotovo | A/D `YAW ±15`, ↑/↓ `PITCH ±15`, W/O/L pohyb, T `GOTO`, mezerník tah, Tab bod, X `WAIT`, V vrstva, R vzor, M materiál v čase; M,1 a M,2 jsou sekvence. |
+| **Tah** | Hotovo | Mezerník vkládá celou dvojici `BEGIN_STROKE`/`END_STROKE`, bod zůstává samostatný objekt a nikdy nezačíná tah. |
+| **První osoba** | Hotovo | `Jsem Wispa` pozastaví přehrávání, použije koncovou pózu z kompilátoru, ukáže kříž a stav a `Zpět do editoru` obnoví orbitovou kameru i přepínač. |
+| **Let** | Hotovo | Stisk do 200 ms vloží předvolbu, držení letí 1 jednotku za sekundu od stisku; přímé držení se sloučí do jednoho pohybu, zatáčení se vzorkuje po 0,1 s. První překladová klávesa vlastní pohyb. |
+| **Řízení myší** | Hotovo | Pravé tlačítko řídí Wispa s invertovaným svislým vstupem, bez W otáčí na místě, s W zakřivuje dráhu, po uvolnění pokračuje posledním směrem; plná svislá smyčka je bez clampu. Relativní vstup, grab a uvolnění při Esc, ztrátě fokusu i opuštění režimu. |
+| **Vzor** | Hotovo | R zaznamená transakční vzor, druhé R otevře celkový počet provedení, vloží se jeden `REPEAT`, průchody navazují relativně a zůstávají uvnitř tahu; zrušení vrátí počáteční pózu. |
+| **Ověření** | Hotovo | Deterministické testy s řízeným časem: bod versus tah, struktura vzoru, směr a uvolnění, plná smyčka a replay, různé snímkové frekvence, navazování průchodů, časy materiálů a bezpečnost vstupu. |
+
 ## Kritérium dokončení
 
 Fázi 2 lze považovat za dokončenou při splnění všech bodů:
 
 1. The Late Spark vznikne pouze z dlaždic a výsledný program odpovídá ukázce.
 2. `cargo fmt --all -- --check`, `cargo check --locked` a `cargo test --locked`
-   projdou; aktuálně 85 testů, 0 selhalo.
+   projdou; aktuálně 103 testů, 0 selhalo.
 3. Inspektor zobrazuje resolved časy a odmítne neplatné názvy i neplatné akce
    dlaždic bez ztráty posledního platného programu.
 4. Ruční ověření v nativním okně na cílovém počítači (myš, klávesnice, DPI).
-   Tento bod zatím není splněn.
+   včetně skutečného letu smyčky. Tento bod zatím není splněn.
 
 ## Známá omezení
 

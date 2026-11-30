@@ -41,8 +41,23 @@ a událost nese pořadí v rozbaleném zdroji (`order`) a zdrojový rozsah (`spa
 Kompilátor je jediná autorita času: při shodě časů rozhoduje pořadí zdroje,
 vytvoření objektu musí předcházet události, která ho mění, a resolved časy
 vydává přes `timings_for_span`, `movement_for_span` a `event_times_for_span`.
+Kompilátor také ukládá vzorky pózy (`Pose`: pozice, heading, right) po každém
+příkazu; `pose_at` a `end_pose` jsou jediný zdroj orientace pro první osobu a
+replay. Absolutní `AT` událost za koncem kreslení kurzor neposouvá.
 Evaluace rekonstruuje polohu Wispa, částečný tah a materiály pro libovolný
 scénický čas, včetně zpětného seeku a `GOTO`.
+
+### `src/authoring.rs`
+
+Klávesové a letové autorství staví obyčejné DSL příkazy, takže výsledek je vždy
+reprodukovatelný ze zdrojového kódu. `Destination` určuje konec programu nebo
+vnitřek otevřeného tahu a vkládá příkazy přes `EditorModel`. `Gesture` drží
+společný model orientace pro živý let i replay: krátký stisk nad prahem 200 ms
+vloží předvolbu, držení letí 1 jednotku za sekundu a zatáčení se vzorkuje po
+0,1 s scénického času, nikoli po snímcích nebo událostech myši. Přímé držení se
+na konci sloučí do jednoho pohybu. `repeat_block` ověří neprázdný vzor a vloží
+jediný `REPEAT` s celkovým počtem provedení; `material_event` překládá režimy
+`V čase` / `O … dříve` / `O … později` na `AT` a kladný nebo záporný `OFFSET`.
 
 ### `src/material.rs`
 
@@ -52,14 +67,19 @@ kompilaci; renderer mění shaderovou pipeline pouze po úspěšné přípravě.
 
 ### `src/renderer.rs` a `shaders/scene.wgsl`
 
-Vykreslují WGPU scénu (grid, tahy, body, Wisp) a egui UI. Scene shader pracuje
+Vykreslují WGPU scénu (grid, tahy, body, Wisp) a egui UI. Renderer přijímá
+`ViewBasis` a příznak `show_wisp`; v první osobě se vlastní marker Wispa
+nevykreslí, aby nezakrýval kameru. Scene shader pracuje
 s kamerou a materiálovými pravidly; geometrie nese údaje o narození a
 obloukové souřadnici tahu. Viewport je oříznutý na oblast scény.
 
 ### `src/viewport.rs`
 
-Obsahuje orbit, zoom bounds, pan, view-projection a fit-to-bounds pomocníky
-nezávislé na stavu parseru.
+Obsahuje orbit, zoom bounds, pan, view-projection a fit-to-bounds pomocníky.
+`ViewBasis` sdílí kameru orbitového pohledu a první osoby; první osoba
+odvozuje `up` z osy `right` Wispa, takže smyčka vzhůru nohama zůstává
+souvislá a svislé natočení se neomezuje. Pomocníky drží nezávislé na stavu
+parseru.
 
 ### `src/program.rs`
 
@@ -106,11 +126,13 @@ nepřepíše. Soubor je nyní pevně `wisp-project.json` v pracovním adresáři
 
 ## Stav a ověření
 
-Fáze 2 (Wisp 1.1) je implementovaná: prázdný projekt, typovaná paleta, skupiny,
-plný inspektor, české texty, pořadí stejných časů a resolved časy. Poslední
-běh `cargo fmt --all -- --check`, `cargo check --locked` a
-`cargo test --locked` prošel s 85 testy a 0 selháními; `cargo run` otevřel
-nativní okno. Ruční myší průchod nebyl proveden.
+Fáze 2 (Wisp 1.1) i navazující autorská fáze (Wisp 1.2) jsou implementované:
+klávesové autorství, let v první osobě, řízení pravým tlačítkem a záznam
+vzoru. Fáze 2 zahrnuje prázdný projekt, typovanou paletu, skupiny, plný
+inspektor, české texty, pořadí stejných časů a resolved časy. Poslední běh
+`cargo fmt --all -- --check`, `cargo check --locked` a `cargo test --locked`
+prošel 103 testy a 0 selháními. `cargo run` otevřel nativní okno, ale nikdo
+v tomto prostředí ručně neproletěl smyčku skutečnou myší a klávesnicí.
 
 ## Známá omezení
 

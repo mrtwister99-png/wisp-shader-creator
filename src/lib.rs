@@ -1,3 +1,4 @@
+pub mod authoring;
 pub mod dsl;
 pub mod editor;
 pub mod material;

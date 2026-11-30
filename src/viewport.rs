@@ -73,6 +73,17 @@ impl Camera {
             .normalize_or_zero()
     }
 
+    /// The shared view for orbit rendering and first-person flight.
+    pub fn basis(&self) -> ViewBasis {
+        ViewBasis {
+            position: self.position(),
+            forward: self.view_direction(),
+            right: self.right(),
+            up: self.up(),
+            pan: self.pan,
+        }
+    }
+
     pub fn view_projection(&self, aspect_ratio: f32, viewport_size: Vec2) -> Mat4 {
         let aspect_ratio = if aspect_ratio.is_finite() && aspect_ratio > 0.0 {
             aspect_ratio
@@ -120,6 +131,73 @@ impl Camera {
             .clamp(MIN_CAMERA_DISTANCE, MAX_CAMERA_DISTANCE);
         self.pan = Vec2::ZERO;
         true
+    }
+}
+
+/// Camera basis used by both the orbit camera and first-person flight. The
+/// scene renderer only needs a position and an orthonormal frame, so replay
+/// and live flight share exactly one projection.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewBasis {
+    pub position: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub pan: Vec2,
+}
+
+impl ViewBasis {
+    pub fn from_camera(camera: &Camera) -> Self {
+        camera.basis()
+    }
+
+    /// First-person basis. The Wisp's `right` axis decides which way is up, so
+    /// a full vertical loop keeps a coherent, upside-down horizon.
+    pub fn first_person(position: Vec3, heading: Vec3, right: Vec3) -> Self {
+        let forward = heading.normalize_or_zero();
+        let forward = if forward == Vec3::ZERO {
+            Vec3::Y
+        } else {
+            forward
+        };
+        let right = right.normalize_or_zero();
+        let right = if right == Vec3::ZERO { Vec3::X } else { right };
+        let up = right.cross(forward).normalize_or_zero();
+        Self {
+            position,
+            forward,
+            right,
+            up,
+            pan: Vec2::ZERO,
+        }
+    }
+
+    pub fn view_direction(&self) -> Vec3 {
+        self.forward
+    }
+
+    pub fn view_projection(&self, aspect_ratio: f32, viewport_size: Vec2) -> Mat4 {
+        let aspect_ratio = if aspect_ratio.is_finite() && aspect_ratio > 0.0 {
+            aspect_ratio
+        } else {
+            1.0
+        };
+        let pan = if viewport_size.x.is_finite()
+            && viewport_size.y.is_finite()
+            && viewport_size.x > 0.0
+            && viewport_size.y > 0.0
+        {
+            Vec3::new(
+                2.0 * self.pan.x / viewport_size.x,
+                -2.0 * self.pan.y / viewport_size.y,
+                0.0,
+            )
+        } else {
+            Vec3::ZERO
+        };
+        let view = Mat4::look_at_rh(self.position, self.position + self.forward, self.up);
+        let projection = Mat4::perspective_rh(FIELD_OF_VIEW, aspect_ratio, 0.01, 100_000.0);
+        Mat4::from_translation(pan) * projection * view
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::{material::MaterialRegistry, timeline::SceneState, viewport::Camera};
+use crate::{material::MaterialRegistry, timeline::SceneState, viewport::ViewBasis};
 use egui_wgpu::{Renderer as EguiRenderer, ScreenDescriptor};
 use glam::Vec3;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ mod tests {
     use super::*;
     use crate::material::default_materials;
     use crate::timeline::{compile_source, evaluate, Movement, Point};
+    use crate::viewport::Camera;
 
     #[test]
     fn scene_mesh_contains_grid_and_filters_hidden_layers() {
@@ -27,9 +28,11 @@ mod tests {
         .unwrap();
         let state = evaluate(&timeline, timeline.scene_end());
         let camera = Camera::default();
+        let view = ViewBasis::from_camera(&camera);
         let materials = MaterialRegistry::default();
-        let visible = build_scene_vertices(&state, &camera, &[], &materials, 0.0);
-        let hidden = build_scene_vertices(&state, &camera, &["ink".to_string()], &materials, 0.0);
+        let visible = build_scene_vertices(&state, &view, &[], &materials, 0.0, true);
+        let hidden =
+            build_scene_vertices(&state, &view, &["ink".to_string()], &materials, 0.0, true);
 
         assert!(visible.len() > 204);
         assert_eq!(visible.len() - hidden.len(), 12);
@@ -50,12 +53,14 @@ mod tests {
             strokes: Vec::new(),
             active_movement: None,
         };
+        let camera = Camera::default();
         let vertices = build_scene_vertices(
             &state,
-            &Camera::default(),
+            &ViewBasis::from_camera(&camera),
             &[],
             &MaterialRegistry::default(),
             0.0,
+            true,
         );
 
         assert_eq!(vertices.len(), 204 + 216);
@@ -81,8 +86,9 @@ mod tests {
             }),
         };
         let camera = Camera::default();
+        let view = ViewBasis::from_camera(&camera);
         let materials = MaterialRegistry::default();
-        let vertices = build_scene_vertices(&scene, &camera, &[], &materials, 0.5);
+        let vertices = build_scene_vertices(&scene, &view, &[], &materials, 0.5, true);
         let movement_vertices: Vec<_> = vertices
             .iter()
             .filter(|vertex| vertex[5..9] == [0.093, 0.497, 0.922, 0.55])
@@ -94,7 +100,7 @@ mod tests {
             .all(|vertex| vertex[0] >= -0.01 && vertex[0] <= 1.01));
 
         scene.active_movement = None;
-        let without_movement = build_scene_vertices(&scene, &camera, &[], &materials, 0.5);
+        let without_movement = build_scene_vertices(&scene, &view, &[], &materials, 0.5, true);
         assert_eq!(vertices.len() - without_movement.len(), 6);
     }
 
@@ -131,7 +137,15 @@ mod tests {
         )
         .unwrap();
         let state = evaluate(&timeline, 2.0);
-        let vertices = build_scene_vertices(&state, &Camera::default(), &[], &materials, 2.0);
+        let camera = Camera::default();
+        let vertices = build_scene_vertices(
+            &state,
+            &ViewBasis::from_camera(&camera),
+            &[],
+            &materials,
+            2.0,
+            true,
+        );
 
         assert!(vertices.iter().any(|vertex| {
             vertex[9] == 0.0 && (vertex[3] - 2.0).abs() < 0.0001 && vertex[4] == 0.0
@@ -293,10 +307,11 @@ impl Renderer {
         pixels_per_point: f32,
         scene: &SceneState,
         scene_time: f32,
-        camera: &Camera,
+        view_basis: &ViewBasis,
         viewport: egui::Rect,
         hidden_layers: &[String],
         materials: &MaterialRegistry,
+        show_wisp: bool,
     ) -> Result<(), wgpu::SurfaceError> {
         let requested_signature = materials.signature();
         if requested_signature != self.material_signature
@@ -363,7 +378,7 @@ impl Renderer {
         }
         if let Some((x, y, width, height)) = viewport_bounds {
             let aspect_ratio = width as f32 / height as f32;
-            let matrix = camera
+            let matrix = view_basis
                 .view_projection(aspect_ratio, glam::Vec2::new(width as f32, height as f32))
                 .to_cols_array();
             let mut camera_uniform = [0.0_f32; 20];
@@ -376,10 +391,11 @@ impl Renderer {
             );
             let vertices = build_scene_vertices(
                 scene,
-                camera,
+                view_basis,
                 hidden_layers,
                 &self.active_materials,
                 scene_time,
+                show_wisp,
             );
             if !vertices.is_empty() {
                 let vertex_buffer =
@@ -471,10 +487,11 @@ fn viewport_scissor(
 
 fn build_scene_vertices(
     scene: &SceneState,
-    camera: &Camera,
+    view: &ViewBasis,
     hidden_layers: &[String],
     materials: &MaterialRegistry,
     scene_time: f32,
+    show_wisp: bool,
 ) -> Vec<[f32; 10]> {
     let mut vertices = Vec::new();
     let material_ids: HashMap<&str, f32> = materials
@@ -491,7 +508,7 @@ fn build_scene_vertices(
             Vec3::new(value, GRID_EXTENT as f32, 0.0),
             0.012,
             grid_color,
-            camera,
+            view,
             0.0,
             0.0,
             -1.0,
@@ -502,7 +519,7 @@ fn build_scene_vertices(
             Vec3::new(GRID_EXTENT as f32, value, 0.0),
             0.012,
             grid_color,
-            camera,
+            view,
             0.0,
             0.0,
             -1.0,
@@ -525,7 +542,7 @@ fn build_scene_vertices(
                 pair[1].position,
                 0.12,
                 [0.18, 0.0, 0.0, 0.65],
-                camera,
+                view,
                 0.0,
                 0.0,
                 -1.0,
@@ -536,7 +553,7 @@ fn build_scene_vertices(
                 pair[1].position,
                 0.07,
                 color,
-                camera,
+                view,
                 (scene_time - pair[0].birth).max(0.0),
                 (scene_time - pair[1].birth).max(0.0),
                 pair[0].stroke_u,
@@ -553,7 +570,7 @@ fn build_scene_vertices(
             scene.wisp,
             0.045,
             [0.093, 0.497, 0.922, 0.55],
-            camera,
+            view,
             0.0,
             0.0,
             -1.0,
@@ -576,7 +593,7 @@ fn build_scene_vertices(
             point.position,
             0.34,
             material_color(&point.material),
-            camera,
+            view,
             (scene_time - point.birth).max(0.0),
             0.0,
             material_id,
@@ -586,7 +603,7 @@ fn build_scene_vertices(
             point.position,
             0.24,
             [0.94, 0.94, 0.94, 1.0],
-            camera,
+            view,
             0.0,
             0.0,
             -1.0,
@@ -596,7 +613,7 @@ fn build_scene_vertices(
             point.position,
             0.20,
             [0.18, 0.0, 0.0, 1.0],
-            camera,
+            view,
             0.0,
             0.0,
             -1.0,
@@ -606,43 +623,47 @@ fn build_scene_vertices(
             point.position,
             0.14,
             material_color(&point.material),
-            camera,
+            view,
             (scene_time - point.birth).max(0.0),
             0.0,
             material_id,
         );
     }
 
-    append_circle(
-        &mut vertices,
-        scene.wisp,
-        0.29,
-        [0.093, 0.497, 0.922, 0.24],
-        camera,
-        0.0,
-        0.0,
-        -1.0,
-    );
-    append_circle(
-        &mut vertices,
-        scene.wisp,
-        0.22,
-        [0.18, 0.0, 0.0, 1.0],
-        camera,
-        0.0,
-        0.0,
-        -1.0,
-    );
-    append_circle(
-        &mut vertices,
-        scene.wisp,
-        0.15,
-        [0.093, 0.497, 0.922, 1.0],
-        camera,
-        0.0,
-        0.0,
-        -1.0,
-    );
+    // In first person the camera sits inside the Wisp, so its own opaque
+    // marker is omitted instead of obstructing the view.
+    if show_wisp {
+        append_circle(
+            &mut vertices,
+            scene.wisp,
+            0.29,
+            [0.093, 0.497, 0.922, 0.24],
+            view,
+            0.0,
+            0.0,
+            -1.0,
+        );
+        append_circle(
+            &mut vertices,
+            scene.wisp,
+            0.22,
+            [0.18, 0.0, 0.0, 1.0],
+            view,
+            0.0,
+            0.0,
+            -1.0,
+        );
+        append_circle(
+            &mut vertices,
+            scene.wisp,
+            0.15,
+            [0.093, 0.497, 0.922, 1.0],
+            view,
+            0.0,
+            0.0,
+            -1.0,
+        );
+    }
     vertices
 }
 
@@ -652,7 +673,7 @@ fn append_segment(
     end: Vec3,
     half_width: f32,
     color: [f32; 4],
-    camera: &Camera,
+    view: &ViewBasis,
     age: f32,
     stroke_u: f32,
     material_id: f32,
@@ -663,7 +684,7 @@ fn append_segment(
         end,
         half_width,
         color,
-        camera,
+        view,
         age,
         age,
         stroke_u,
@@ -678,7 +699,7 @@ fn append_segment_with_inputs(
     end: Vec3,
     half_width: f32,
     color: [f32; 4],
-    camera: &Camera,
+    view: &ViewBasis,
     start_age: f32,
     end_age: f32,
     start_u: f32,
@@ -689,12 +710,8 @@ fn append_segment_with_inputs(
     if direction == Vec3::ZERO {
         return;
     }
-    let side = direction.cross(camera.view_direction()).normalize_or_zero();
-    let side = if side == Vec3::ZERO {
-        camera.right()
-    } else {
-        side
-    } * half_width;
+    let side = direction.cross(view.view_direction()).normalize_or_zero();
+    let side = if side == Vec3::ZERO { view.right } else { side } * half_width;
     append_triangle(
         vertices,
         [start - side, start + side, end - side],
@@ -718,7 +735,7 @@ fn append_circle(
     center: Vec3,
     radius: f32,
     color: [f32; 4],
-    camera: &Camera,
+    view: &ViewBasis,
     age: f32,
     stroke_u: f32,
     material_id: f32,
@@ -728,7 +745,7 @@ fn append_circle(
         center,
         radius,
         color,
-        camera,
+        view,
         age,
         stroke_u,
         material_id,
@@ -740,13 +757,13 @@ fn append_circle_with_inputs(
     center: Vec3,
     radius: f32,
     color: [f32; 4],
-    camera: &Camera,
+    view: &ViewBasis,
     age: f32,
     stroke_u: f32,
     material_id: f32,
 ) {
-    let right = camera.right();
-    let up = camera.up();
+    let right = view.right;
+    let up = view.up;
     for segment in 0..CIRCLE_SEGMENTS {
         let first = std::f32::consts::TAU * segment as f32 / CIRCLE_SEGMENTS as f32;
         let second = std::f32::consts::TAU * (segment + 1) as f32 / CIRCLE_SEGMENTS as f32;

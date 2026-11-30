@@ -3,20 +3,22 @@ use std::time::Instant;
 use std::{collections::HashMap, sync::Arc};
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::PhysicalKey,
-    window::{Window, WindowId},
+    window::Window,
+    window::WindowId,
 };
+use wisp_shader_creator::authoring::{self, Destination, EventMode, Gesture};
 use wisp_shader_creator::dsl::{self, Command, Direction, EventTiming, SourceSpan, TargetKind};
 use wisp_shader_creator::editor::{EditorError, EditorModel};
 use wisp_shader_creator::material::{MaterialDiagnostic, MaterialRegistry};
 use wisp_shader_creator::program::{CameraSettings, Project};
 use wisp_shader_creator::renderer::Renderer;
 use wisp_shader_creator::text;
-use wisp_shader_creator::timeline::{compile_source, evaluate, Timeline};
+use wisp_shader_creator::timeline::{compile_source, evaluate, Pose, Timeline};
 use wisp_shader_creator::viewport::{
-    Camera, MAX_CAMERA_DISTANCE, MAX_CAMERA_PITCH, MIN_CAMERA_DISTANCE, MIN_CAMERA_PITCH,
+    Camera, ViewBasis, MAX_CAMERA_DISTANCE, MAX_CAMERA_PITCH, MIN_CAMERA_DISTANCE, MIN_CAMERA_PITCH,
 };
 
 const BURGUNDY: egui::Color32 = egui::Color32::from_rgb(92, 0, 0);
@@ -60,30 +62,44 @@ enum InspectorAction {
     Replace(Command),
 }
 
-/// Beginner facing event timing choices: "V čase", "O … dříve", "O … později".
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EventMode {
-    At,
-    Before,
-    After,
+#[derive(Clone, Debug)]
+struct AuthorCapture {
+    commands: Vec<Command>,
+    destination: Destination,
+    start_pose: Pose,
 }
 
-impl EventMode {
-    fn from_command(timing: EventTiming, seconds: f32) -> Self {
-        match timing {
-            EventTiming::At => EventMode::At,
-            EventTiming::Offset if seconds < 0.0 => EventMode::Before,
-            EventTiming::Offset => EventMode::After,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            EventMode::At => "V čase",
-            EventMode::Before => "O … dříve",
-            EventMode::After => "O … později",
-        }
-    }
+#[derive(Clone, Debug)]
+enum AuthorDialog {
+    Teleport {
+        x: String,
+        y: String,
+        z: String,
+        error: Option<String>,
+    },
+    Wait {
+        seconds: String,
+        error: Option<String>,
+    },
+    Repeat {
+        count: String,
+        error: Option<String>,
+    },
+    Layer {
+        name: String,
+        error: Option<String>,
+    },
+    Event {
+        mode: EventMode,
+        magnitude: String,
+        target: TargetKind,
+        name: String,
+        material: String,
+        /// True while no text field owns the keyboard, so 1 and 2 can switch
+        /// the timing mode without stealing digits from a field.
+        mode_keys: bool,
+        error: Option<String>,
+    },
 }
 
 struct App {
@@ -117,6 +133,26 @@ struct App {
     fps: f32,
     modifiers: egui::Modifiers,
     pointer_position: egui::Pos2,
+    authoring_enabled: bool,
+    flying: bool,
+    author_pose: Pose,
+    author_destination: Destination,
+    author_material: String,
+    author_stroke: Option<Vec<usize>>,
+    author_capture: Option<AuthorCapture>,
+    author_gesture: Option<Gesture>,
+    author_preview_commands: Vec<Command>,
+    author_preview: Option<Timeline>,
+    author_dialog: Option<AuthorDialog>,
+    author_status: Option<String>,
+    author_saved_camera: Option<Camera>,
+    author_saved_enabled: bool,
+    author_keys_down: std::collections::HashSet<egui::Key>,
+    held_translation: Option<egui::Key>,
+    steering: bool,
+    raw_mouse: glam::Vec2,
+    viewport_hovered: bool,
+    cursor_grabbed: bool,
 }
 
 impl App {
@@ -133,6 +169,12 @@ impl App {
             .map(|material| (material.name.clone(), material.source.clone()))
             .collect();
         let draft_source = project.source.clone();
+        let author_pose = timeline.end_pose();
+        let author_material = project
+            .materials
+            .first()
+            .map(|material| material.name.clone())
+            .unwrap_or_else(|| "cyan".to_string());
         let context = egui::Context::default();
         let mut visuals = egui::Visuals::light();
         visuals.panel_fill = egui::Color32::from_rgb(222, 222, 222);
@@ -168,6 +210,26 @@ impl App {
             fps: 60.0,
             modifiers: egui::Modifiers::default(),
             pointer_position: egui::Pos2::ZERO,
+            authoring_enabled: false,
+            flying: false,
+            author_pose,
+            author_destination: Destination::End,
+            author_material,
+            author_stroke: None,
+            author_capture: None,
+            author_gesture: None,
+            author_preview_commands: Vec::new(),
+            author_preview: None,
+            author_dialog: None,
+            author_status: None,
+            author_saved_camera: None,
+            author_saved_enabled: false,
+            author_keys_down: std::collections::HashSet::new(),
+            held_translation: None,
+            steering: false,
+            raw_mouse: glam::Vec2::ZERO,
+            viewport_hovered: false,
+            cursor_grabbed: false,
         }
     }
 
@@ -249,6 +311,26 @@ impl App {
                 self.pending_new_project = false;
                 self.number_buffers.clear();
                 self.name_buffers.clear();
+                self.flying = false;
+                self.authoring_enabled = false;
+                self.author_pose = self.timeline.end_pose();
+                self.author_destination = Destination::End;
+                self.author_material = self
+                    .project
+                    .materials
+                    .first()
+                    .map(|material| material.name.clone())
+                    .unwrap_or_else(|| "cyan".to_string());
+                self.author_stroke = None;
+                self.author_capture = None;
+                self.author_gesture = None;
+                self.author_preview_commands.clear();
+                self.author_preview = None;
+                self.author_dialog = None;
+                self.author_status = None;
+                self.author_saved_camera = None;
+                self.held_translation = None;
+                self.author_keys_down.clear();
                 self.frame_drawing();
             }
             Err(error) => self.source_draft_error = Some(error),
@@ -547,6 +629,17 @@ impl ApplicationHandler for App {
                     unit: egui::MouseWheelUnit::Line,
                 });
             }
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.author_keys_down.clear();
+                    self.held_translation = None;
+                    self.raw_mouse = glam::Vec2::ZERO;
+                    self.stop_steering();
+                    if self.author_gesture.is_some() {
+                        self.cancel_gesture();
+                    }
+                }
+            }
             WindowEvent::ModifiersChanged(modifiers) => {
                 let state = modifiers.state();
                 let ctrl = state.control_key();
@@ -572,6 +665,20 @@ impl ApplicationHandler for App {
                         KeyCode::Home => Some(egui::Key::Home),
                         KeyCode::End => Some(egui::Key::End),
                         KeyCode::Tab => Some(egui::Key::Tab),
+                        KeyCode::Space => Some(egui::Key::Space),
+                        KeyCode::Escape => Some(egui::Key::Escape),
+                        KeyCode::KeyA => Some(egui::Key::A),
+                        KeyCode::KeyD => Some(egui::Key::D),
+                        KeyCode::KeyW => Some(egui::Key::W),
+                        KeyCode::KeyO => Some(egui::Key::O),
+                        KeyCode::KeyL => Some(egui::Key::L),
+                        KeyCode::KeyT => Some(egui::Key::T),
+                        KeyCode::KeyX => Some(egui::Key::X),
+                        KeyCode::KeyV => Some(egui::Key::V),
+                        KeyCode::KeyR => Some(egui::Key::R),
+                        KeyCode::KeyM => Some(egui::Key::M),
+                        KeyCode::Digit1 => Some(egui::Key::Num1),
+                        KeyCode::Digit2 => Some(egui::Key::Num2),
                         _ => None,
                     };
                     if let Some(key) = key {
@@ -604,6 +711,7 @@ impl ApplicationHandler for App {
                         self.playing = false;
                     }
                 }
+                self.advance_authoring(delta);
 
                 let window_size = self.window.as_ref().unwrap().inner_size();
                 let scale = self.window.as_ref().unwrap().scale_factor() as f32;
@@ -623,8 +731,30 @@ impl ApplicationHandler for App {
 
                 let paint_jobs =
                     ui_context.tessellate(full_output.shapes, full_output.pixels_per_point);
+                let render_view = if self.flying {
+                    ViewBasis::first_person(
+                        self.author_pose.position,
+                        self.author_pose.heading,
+                        self.author_pose.right,
+                    )
+                } else {
+                    ViewBasis::from_camera(&self.camera)
+                };
+                let active_timeline = if self.flying {
+                    self.author_preview.as_ref().unwrap_or(&self.timeline)
+                } else {
+                    &self.timeline
+                };
+                let scene_time = if self.flying {
+                    active_timeline.scene_end()
+                } else {
+                    self.scene_time
+                };
+                let state = evaluate(active_timeline, scene_time);
+                let viewport = self.viewport_rect.unwrap_or_else(|| {
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO)
+                });
                 if let Some(renderer) = &mut self.renderer {
-                    let state = evaluate(&self.timeline, self.scene_time);
                     let hidden_layers: Vec<String> = self
                         .project
                         .layer_visibility
@@ -637,13 +767,12 @@ impl ApplicationHandler for App {
                         &full_output.textures_delta,
                         full_output.pixels_per_point,
                         &state,
-                        self.scene_time,
-                        &self.camera,
-                        self.viewport_rect.unwrap_or_else(|| {
-                            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO)
-                        }),
+                        scene_time,
+                        &render_view,
+                        viewport,
                         &hidden_layers,
                         &self.material_registry,
+                        !self.flying,
                     ) {
                         match error {
                             wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
@@ -667,6 +796,19 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.steering {
+                self.raw_mouse += glam::Vec2::new(delta.0 as f32, delta.1 as f32);
+            }
+        }
+    }
+
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -684,6 +826,8 @@ impl App {
         self.right_panel(ctx);
         self.timeline_panel(ctx);
         self.viewport_panel(ctx);
+        self.handle_authoring_input(ctx);
+        self.author_dialog(ctx);
         self.new_project_dialog(ctx);
     }
 
@@ -724,7 +868,9 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(error) = &self.project_io_error {
-                            ui.label(egui::RichText::new(error).color(egui::Color32::DARK_RED));
+                            ui.label(
+                                egui::RichText::new(error.as_str()).color(egui::Color32::DARK_RED),
+                            );
                         }
                     });
                 });
@@ -1901,29 +2047,60 @@ impl App {
                 let (viewport_rect, response) =
                     ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                 self.viewport_rect = Some(viewport_rect);
-                if response.dragged_by(egui::PointerButton::Primary) {
-                    let delta = ctx.input(|input| input.pointer.delta());
-                    self.camera.orbit(glam::Vec2::new(delta.x, delta.y));
-                }
-                if response.dragged_by(egui::PointerButton::Secondary) {
-                    let delta = ctx.input(|input| input.pointer.delta());
-                    self.camera.pan_screen(
-                        glam::Vec2::new(delta.x, delta.y),
-                        glam::Vec2::new(viewport_rect.width(), viewport_rect.height()),
-                    );
-                }
-                let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
-                if response.hovered() && scroll.abs() > 0.01 {
-                    self.camera.zoom(scroll);
+                self.viewport_hovered = response.hovered();
+                if self.flying {
+                    // Right mouse steers the Wisp itself; the orbit camera is
+                    // untouched while flying.
+                    let pressed = ctx.input(|input| {
+                        input.pointer.button_pressed(egui::PointerButton::Secondary)
+                    });
+                    if pressed && response.hovered() {
+                        self.start_steering();
+                    }
+                    if self.steering
+                        && !ctx.input(|input| {
+                            input.pointer.button_down(egui::PointerButton::Secondary)
+                        })
+                    {
+                        self.stop_steering();
+                    }
+                } else {
+                    if response.dragged_by(egui::PointerButton::Primary) {
+                        let delta = ctx.input(|input| input.pointer.delta());
+                        self.camera.orbit(glam::Vec2::new(delta.x, delta.y));
+                    }
+                    if response.dragged_by(egui::PointerButton::Secondary) {
+                        let delta = ctx.input(|input| input.pointer.delta());
+                        self.camera.pan_screen(
+                            glam::Vec2::new(delta.x, delta.y),
+                            glam::Vec2::new(viewport_rect.width(), viewport_rect.height()),
+                        );
+                    }
+                    let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
+                    if response.hovered() && scroll.abs() > 0.01 {
+                        self.camera.zoom(scroll);
+                    }
                 }
                 let painter = ui.painter_at(viewport_rect);
                 painter.text(
-                    viewport_rect.left_top() + egui::vec2(12.0, 12.0),
+                    viewport_rect.left_top() + egui::vec2(12.0, 10.0),
                     egui::Align2::LEFT_TOP,
                     format!("Čas scény {}", text::seconds(self.scene_time)),
                     egui::FontId::proportional(16.0),
                     BURGUNDY,
                 );
+                if self.flying {
+                    let center = viewport_rect.center();
+                    let stroke = egui::Stroke::new(1.5_f32, BURGUNDY);
+                    for (from, to) in [
+                        (egui::vec2(-11.0, 0.0), egui::vec2(-4.0, 0.0)),
+                        (egui::vec2(4.0, 0.0), egui::vec2(11.0, 0.0)),
+                        (egui::vec2(0.0, -11.0), egui::vec2(0.0, -4.0)),
+                        (egui::vec2(0.0, 4.0), egui::vec2(0.0, 11.0)),
+                    ] {
+                        painter.line_segment([center + from, center + to], stroke);
+                    }
+                }
                 let frame_rect = egui::Rect::from_min_size(
                     viewport_rect.right_top() + egui::vec2(-150.0, 12.0),
                     egui::vec2(138.0, 30.0),
@@ -1931,10 +2108,1046 @@ impl App {
                 if ui
                     .put(frame_rect, egui::Button::new("Zobrazit celou kresbu"))
                     .clicked()
+                    && !self.flying
                 {
                     self.frame_drawing();
                 }
+                self.authoring_overlay(ctx, viewport_rect);
             });
+    }
+
+    fn authoring_overlay(&mut self, ctx: &egui::Context, viewport: egui::Rect) {
+        egui::Area::new(egui::Id::new("authoring_overlay"))
+            .fixed_pos(viewport.left_top() + egui::vec2(8.0, 34.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(egui::Color32::from_white_alpha(228))
+                    .inner_margin(egui::Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(340.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(self.authoring_enabled, "Psaní příkazy")
+                                .clicked()
+                            {
+                                self.authoring_toggle();
+                            }
+                            if self.flying {
+                                if ui.button("Zpět do editoru").clicked() {
+                                    self.exit_flight();
+                                }
+                            } else if ui.button("Jsem Wispa").clicked() {
+                                self.enter_flight();
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Zápis: {}",
+                                self.author_destination.label(&self.editor_model)
+                            ))
+                            .small()
+                            .color(BURGUNDY),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Materiál").small());
+                            let materials: Vec<String> = self
+                                .project
+                                .materials
+                                .iter()
+                                .map(|material| material.name.clone())
+                                .collect();
+                            egui::ComboBox::from_id_source("author_material")
+                                .selected_text(self.author_material.clone())
+                                .show_ui(ui, |ui| {
+                                    for material in materials {
+                                        if ui
+                                            .selectable_label(
+                                                self.author_material == material,
+                                                &material,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.author_material = material;
+                                        }
+                                    }
+                                });
+                            if self.author_stroke.is_some() {
+                                ui.label(
+                                    egui::RichText::new("Kreslení tahu: zapnuto")
+                                        .small()
+                                        .color(BURGUNDY),
+                                );
+                            }
+                        });
+                        if self.author_capture.is_some() {
+                            ui.label(
+                                egui::RichText::new("Záznam vzoru: zapnuto")
+                                    .small()
+                                    .color(BURGUNDY),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "R ukončí záznam a zeptá se na počet opakování.",
+                                )
+                                .small(),
+                            );
+                        }
+                        if let Some(status) = &self.author_status {
+                            ui.label(egui::RichText::new(status).small().color(BURGUNDY));
+                        }
+                        ui.label(
+                            egui::RichText::new(if self.flying {
+                                "W/O/L letí, pravé tlačítko + myš řídí (táhni k sobě = nahoru), Esc se vrátí."
+                            } else {
+                                "A/D otočí, ↑/↓ nakloní, mezerník tah, Tab bod."
+                            })
+                            .small(),
+                        );
+                        ui.label(
+                            egui::RichText::new("T přesun, X čekat, V vrstva, R vzor, M materiál v čase.")
+                                .small(),
+                        );
+                    });
+            });
+    }
+}
+
+#[derive(Debug)]
+enum DialogOutcome {
+    None,
+    Close,
+    Teleport(glam::Vec3),
+    Wait(f32),
+    Repeat(usize),
+    Layer(String),
+    Event {
+        mode: EventMode,
+        magnitude: f32,
+        target: TargetKind,
+        name: String,
+        material: String,
+    },
+}
+
+impl App {
+    fn authoring_toggle(&mut self) {
+        self.authoring_enabled = !self.authoring_enabled;
+        if self.authoring_enabled && !self.flying {
+            self.author_pose = self.timeline.end_pose();
+        }
+        self.author_status = Some(if self.authoring_enabled {
+            "Psaní příkazy: zapnuto. Pište do pohledu.".to_string()
+        } else {
+            "Psaní příkazy: vypnuto.".to_string()
+        });
+    }
+
+    fn enter_flight(&mut self) {
+        if self.flying {
+            return;
+        }
+        self.author_saved_camera = Some(self.camera.clone());
+        self.author_saved_enabled = self.authoring_enabled;
+        self.authoring_enabled = true;
+        self.flying = true;
+        self.playing = false;
+        self.author_dialog = None;
+        // The starting pose comes from the compiled program, not from the
+        // last movement vector.
+        self.author_pose = self.timeline.end_pose();
+        self.scene_time = self.timeline.scene_end();
+        self.author_status = Some("Jsem Wispa: letíte z konce programu.".to_string());
+    }
+
+    fn exit_flight(&mut self) {
+        if !self.flying {
+            return;
+        }
+        self.cancel_gesture();
+        self.stop_steering();
+        self.flying = false;
+        self.authoring_enabled = self.author_saved_enabled;
+        if let Some(camera) = self.author_saved_camera.take() {
+            self.camera = camera;
+        }
+        self.author_stroke = None;
+        self.author_destination = Destination::End;
+        self.held_translation = None;
+        self.author_status = Some("Zpět v editoru.".to_string());
+        self.scene_time = self.scene_time.min(self.timeline.scene_end());
+    }
+
+    fn start_steering(&mut self) {
+        if !self.flying || self.steering || self.author_dialog.is_some() {
+            return;
+        }
+        self.steering = true;
+        if self.author_gesture.is_none() {
+            self.author_gesture = Some(Gesture::new(self.author_pose, None));
+        }
+        self.set_cursor_grab(true);
+    }
+
+    fn stop_steering(&mut self) {
+        if !self.steering {
+            return;
+        }
+        self.steering = false;
+        self.set_cursor_grab(false);
+        if self
+            .author_gesture
+            .as_ref()
+            .is_some_and(|gesture| gesture.direction().is_none())
+        {
+            self.author_end_gesture();
+        }
+    }
+
+    fn set_cursor_grab(&mut self, grab: bool) {
+        if self.cursor_grabbed == grab {
+            return;
+        }
+        if let Some(window) = &self.window {
+            if grab {
+                let _ = window
+                    .set_cursor_grab(winit::window::CursorGrabMode::Confined)
+                    .or_else(|_| window.set_cursor_grab(winit::window::CursorGrabMode::Locked));
+                let _ = window.set_cursor_visible(false);
+            } else {
+                let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                let _ = window.set_cursor_visible(true);
+            }
+        }
+        self.cursor_grabbed = grab;
+    }
+
+    fn author_insert(&mut self, commands: Vec<Command>) -> Result<(), String> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        if let Some(capture) = &mut self.author_capture {
+            capture.commands.extend(commands);
+            self.author_status = Some("Zapsáno do vzoru.".to_string());
+            self.author_preview = None;
+            return Ok(());
+        }
+        let destination = self.author_destination.clone();
+        self.author_insert_at(destination, commands)
+    }
+
+    fn author_insert_at(
+        &mut self,
+        destination: Destination,
+        commands: Vec<Command>,
+    ) -> Result<(), String> {
+        if self.editor_model.has_invalid_draft() {
+            return Err(
+                "Zdrojový kód obsahuje neplatný návrh. Opravte ho nebo vraťte poslední platný kód."
+                    .to_string(),
+            );
+        }
+        let mut editor = self.editor_model.clone();
+        match destination.insert(&mut editor, commands) {
+            Ok(_) => {
+                self.commit_editor_model(editor, None);
+                self.author_pose = self.timeline.end_pose();
+                if self.flying {
+                    self.scene_time = self.timeline.scene_end();
+                }
+                self.author_status = None;
+                Ok(())
+            }
+            Err(error) => {
+                let message = editor_error_message(error);
+                self.author_status = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    fn author_toggle_trail(&mut self) {
+        if self.author_capture.is_some() {
+            self.author_status = Some("Během záznamu vzoru nelze přepínat tah.".to_string());
+            return;
+        }
+        if self.author_stroke.take().is_some() {
+            self.author_destination = Destination::End;
+            self.author_status = Some("Tah ukončen.".to_string());
+            return;
+        }
+        if self.editor_model.has_invalid_draft() {
+            self.author_status =
+                Some("Zdrojový kód obsahuje neplatný návrh. Tah nelze začít.".to_string());
+            return;
+        }
+        let name = self.editor_model.unique_name(TargetKind::Stroke, "ribbon");
+        let material = self.author_material.clone();
+        let mut editor = self.editor_model.clone();
+        match editor.append_many(vec![
+            Command::BeginStroke { name, material },
+            Command::EndStroke,
+        ]) {
+            Ok(path) => {
+                let begin = path;
+                self.commit_editor_model(editor, Some(begin.clone()));
+                self.author_stroke = Some(begin.clone());
+                self.author_destination = Destination::Stroke(begin);
+                self.author_pose = self.timeline.end_pose();
+                if self.flying {
+                    self.scene_time = self.timeline.scene_end();
+                }
+                self.author_status = Some("Kreslení tahu: zapnuto".to_string());
+            }
+            Err(error) => self.author_status = Some(editor_error_message(error)),
+        }
+    }
+
+    fn author_point(&mut self) {
+        if self.author_capture.is_some() {
+            self.author_status = Some("Během záznamu vzoru nelze položit bod.".to_string());
+            return;
+        }
+        let name = self.editor_model.unique_name(TargetKind::Point, "point");
+        let material = self.author_material.clone();
+        let _ = self.author_insert(vec![Command::Point { name, material }]);
+    }
+
+    fn author_start_gesture(&mut self, direction: Direction) {
+        if self.author_gesture.is_some() {
+            return;
+        }
+        self.author_gesture = Some(Gesture::new(self.author_pose, Some(direction)));
+    }
+
+    fn advance_authoring(&mut self, dt: f32) {
+        let mouse = std::mem::take(&mut self.raw_mouse);
+        let Some(gesture) = &mut self.author_gesture else {
+            return;
+        };
+        gesture.advance(dt, mouse);
+        let pose = gesture.pose();
+        let emitted = gesture.take_emitted();
+        self.author_pose = pose;
+        if !emitted.is_empty() {
+            self.author_preview_commands.extend(emitted);
+        }
+        self.refresh_author_preview();
+    }
+
+    fn refresh_author_preview(&mut self) {
+        let pending = self.author_preview_commands.clone();
+        let capture = self
+            .author_capture
+            .as_ref()
+            .map(|capture| (capture.destination.clone(), capture.commands.clone()));
+        let (destination, commands) = if let Some((destination, mut body)) = capture {
+            body.extend(pending);
+            if body.is_empty() {
+                self.author_preview = None;
+                return;
+            }
+            let Ok(repeat) = authoring::repeat_block(1, body) else {
+                self.author_preview = None;
+                return;
+            };
+            (destination, vec![repeat])
+        } else {
+            (self.author_destination.clone(), pending)
+        };
+        if commands.is_empty() {
+            self.author_preview = None;
+            return;
+        }
+        let mut editor = self.editor_model.clone();
+        if destination.insert(&mut editor, commands).is_err() {
+            self.author_preview = None;
+            return;
+        }
+        self.author_preview = compile_source(editor.source()).ok();
+    }
+
+    fn author_end_gesture(&mut self) {
+        let Some(gesture) = self.author_gesture.take() else {
+            return;
+        };
+        let pose = gesture.pose();
+        let elapsed = gesture.elapsed();
+        let steered = gesture.has_steering();
+        let direction = gesture.direction();
+        self.author_preview = None;
+        // Sampled steering commands were held back for the live preview; the
+        // finished gesture must keep them.
+        let mut emitted = std::mem::take(&mut self.author_preview_commands);
+        let tap = direction.is_some() && elapsed < authoring::TAP_SECONDS && !steered;
+        let commands = if tap {
+            vec![authoring::move_tap(direction.unwrap())]
+        } else {
+            emitted.extend(gesture.finish());
+            emitted
+        };
+        let final_pose = if tap {
+            pose.moved(direction.unwrap(), 1.0)
+        } else {
+            pose
+        };
+        let capture = self.author_capture.is_some();
+        if self.author_insert(commands).is_ok() && capture {
+            self.author_pose = final_pose;
+        }
+        if !capture {
+            self.author_pose = self.timeline.end_pose();
+        }
+    }
+
+    fn cancel_gesture(&mut self) {
+        self.author_gesture = None;
+        self.author_preview = None;
+        self.author_preview_commands.clear();
+        self.author_pose = self.timeline.end_pose();
+        self.author_status = Some("Nedokončený let byl zahozen.".to_string());
+    }
+
+    fn author_toggle_recording(&mut self) {
+        if self.author_capture.is_some() {
+            self.author_dialog = Some(AuthorDialog::Repeat {
+                count: "2".to_string(),
+                error: None,
+            });
+            return;
+        }
+        if self.editor_model.has_invalid_draft() {
+            self.author_status =
+                Some("Zdrojový kód obsahuje neplatný návrh. Záznam nelze spustit.".to_string());
+            return;
+        }
+        self.author_dialog = None;
+        self.author_capture = Some(AuthorCapture {
+            commands: Vec::new(),
+            destination: self.author_destination.clone(),
+            start_pose: self.author_pose,
+        });
+        self.author_status = Some("Záznam vzoru: zapnuto".to_string());
+        self.author_preview = None;
+    }
+
+    fn author_finish_recording(&mut self, count: usize) {
+        let Some(capture) = self.author_capture.take() else {
+            return;
+        };
+        match authoring::repeat_block(count, capture.commands.clone()) {
+            Ok(repeat) => {
+                let mut editor = self.editor_model.clone();
+                match capture.destination.insert(&mut editor, vec![repeat]) {
+                    Ok(_) => {
+                        self.commit_editor_model(editor, None);
+                        self.author_pose = self.timeline.end_pose();
+                        self.scene_time = self.timeline.scene_end();
+                        self.author_dialog = None;
+                        self.author_preview = None;
+                        self.author_status = Some(format!("Vzor se opakuje {count}×."));
+                    }
+                    Err(error) => {
+                        let message = editor_error_message(error);
+                        self.author_capture = Some(capture);
+                        self.author_dialog = Some(AuthorDialog::Repeat {
+                            count: count.to_string(),
+                            error: Some(message),
+                        });
+                    }
+                }
+            }
+            Err(message) => {
+                self.author_capture = Some(capture);
+                self.author_dialog = Some(AuthorDialog::Repeat {
+                    count: count.to_string(),
+                    error: Some(message),
+                });
+            }
+        }
+    }
+
+    fn author_cancel_recording(&mut self) {
+        let Some(capture) = self.author_capture.take() else {
+            return;
+        };
+        self.author_pose = capture.start_pose;
+        self.author_preview = None;
+        self.author_preview_commands.clear();
+        self.author_status = Some("Záznam vzoru zrušen.".to_string());
+    }
+
+    fn dialog_error(&mut self, message: String) {
+        match &mut self.author_dialog {
+            Some(AuthorDialog::Teleport { error, .. })
+            | Some(AuthorDialog::Wait { error, .. })
+            | Some(AuthorDialog::Repeat { error, .. })
+            | Some(AuthorDialog::Layer { error, .. })
+            | Some(AuthorDialog::Event { error, .. }) => *error = Some(message),
+            None => self.author_status = Some(message),
+        }
+    }
+
+    fn author_teleport(&mut self, position: glam::Vec3) -> Result<(), String> {
+        if self.author_capture.is_some() {
+            return Err("Během záznamu vzoru nelze přeskočit na souřadnice.".to_string());
+        }
+        if self.author_stroke.is_some() {
+            return Err(
+                "Uvnitř tahu nelze přeskočit na souřadnice. Ukončete tah mezerníkem.".to_string(),
+            );
+        }
+        self.author_insert(vec![Command::Goto {
+            x: position.x,
+            y: position.y,
+            z: position.z,
+        }])
+    }
+
+    fn open_author_dialog(&mut self, dialog: AuthorDialog) {
+        self.author_dialog = Some(dialog);
+    }
+
+    fn handle_authoring_input(&mut self, ctx: &egui::Context) {
+        if self.author_dialog.is_some() {
+            self.handle_author_dialog_keys(ctx);
+            return;
+        }
+        if !(self.authoring_enabled || self.flying) {
+            self.author_keys_down.clear();
+            self.held_translation = None;
+            return;
+        }
+        if !(self.flying || self.viewport_hovered) {
+            self.author_keys_down.clear();
+            return;
+        }
+        if ctx.wants_keyboard_input() {
+            self.author_keys_down.clear();
+            return;
+        }
+        if ctx.input(|input| input.modifiers.command || input.modifiers.alt) {
+            self.author_keys_down.clear();
+            return;
+        }
+
+        let keys = [
+            egui::Key::A,
+            egui::Key::D,
+            egui::Key::W,
+            egui::Key::O,
+            egui::Key::L,
+            egui::Key::Space,
+            egui::Key::Tab,
+            egui::Key::T,
+            egui::Key::X,
+            egui::Key::V,
+            egui::Key::R,
+            egui::Key::M,
+            egui::Key::Escape,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+        ];
+        let mut pressed = Vec::new();
+        let mut released = Vec::new();
+        for key in keys {
+            let down = ctx.input(|input| input.key_down(key));
+            let was = self.author_keys_down.contains(&key);
+            if down && !was {
+                self.author_keys_down.insert(key);
+                pressed.push(key);
+            } else if !down && was {
+                self.author_keys_down.remove(&key);
+                released.push(key);
+            }
+        }
+        for key in pressed {
+            self.author_press(key);
+        }
+        for key in released {
+            self.author_release(key);
+        }
+    }
+
+    fn author_press(&mut self, key: egui::Key) {
+        let command = match key {
+            egui::Key::A => Some(authoring::yaw_tap(true)),
+            egui::Key::D => Some(authoring::yaw_tap(false)),
+            egui::Key::ArrowUp => Some(authoring::nose_tap(true)),
+            egui::Key::ArrowDown => Some(authoring::nose_tap(false)),
+            _ => None,
+        };
+        if let Some(command) = command {
+            let _ = self.author_insert(vec![command]);
+            if self.author_capture.is_none() {
+                self.author_pose = self.timeline.end_pose();
+            }
+            return;
+        }
+        match key {
+            egui::Key::Space => self.author_toggle_trail(),
+            egui::Key::Tab => self.author_point(),
+            egui::Key::T => {
+                let position = self.author_pose.position;
+                self.open_author_dialog(AuthorDialog::Teleport {
+                    x: text::editable(position.x),
+                    y: text::editable(position.y),
+                    z: text::editable(position.z),
+                    error: None,
+                });
+            }
+            egui::Key::X => self.open_author_dialog(AuthorDialog::Wait {
+                seconds: "1".to_string(),
+                error: None,
+            }),
+            egui::Key::V => {
+                if self.author_capture.is_some() {
+                    self.author_status =
+                        Some("Během záznamu vzoru nelze měnit vrstvu.".to_string());
+                    return;
+                }
+                let name = self
+                    .editor_model
+                    .target_names(TargetKind::Layer)
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "vrstva".to_string());
+                self.open_author_dialog(AuthorDialog::Layer { name, error: None });
+            }
+            egui::Key::R => self.author_toggle_recording(),
+            egui::Key::M => {
+                if self.author_capture.is_some() {
+                    self.author_status =
+                        Some("Během záznamu vzoru nelze vložit materiálovou událost.".to_string());
+                    return;
+                }
+                let materials: Vec<String> = self
+                    .project
+                    .materials
+                    .iter()
+                    .map(|material| material.name.clone())
+                    .collect();
+                let (target, name) = if let Some(name) =
+                    self.editor_model.target_names(TargetKind::Point).first()
+                {
+                    (TargetKind::Point, name.clone())
+                } else if let Some(name) =
+                    self.editor_model.target_names(TargetKind::Stroke).first()
+                {
+                    (TargetKind::Stroke, name.clone())
+                } else if let Some(name) = self.editor_model.target_names(TargetKind::Layer).first()
+                {
+                    (TargetKind::Layer, name.clone())
+                } else {
+                    self.author_status = Some(
+                        "Nejdřív přidejte bod, tah nebo vrstvu pro událost materiálu.".to_string(),
+                    );
+                    return;
+                };
+                let material = materials
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "cyan".to_string());
+                self.open_author_dialog(AuthorDialog::Event {
+                    mode: EventMode::At,
+                    magnitude: text::editable(self.author_pose_time()),
+                    target,
+                    name,
+                    material,
+                    mode_keys: true,
+                    error: None,
+                });
+            }
+            egui::Key::Escape => {
+                if self.author_capture.is_some() {
+                    self.author_cancel_recording();
+                } else if self.flying {
+                    self.exit_flight();
+                } else {
+                    self.authoring_enabled = false;
+                }
+            }
+            egui::Key::W | egui::Key::O | egui::Key::L => {
+                let direction = match key {
+                    egui::Key::W => Direction::Forward,
+                    egui::Key::O => Direction::Up,
+                    _ => Direction::Down,
+                };
+                if self.held_translation.is_none() {
+                    self.held_translation = Some(key);
+                    if let Some(gesture) = &mut self.author_gesture {
+                        if gesture.direction().is_none() {
+                            gesture.set_direction(direction);
+                        }
+                    } else {
+                        self.author_start_gesture(direction);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn author_release(&mut self, key: egui::Key) {
+        if self.held_translation == Some(key) {
+            self.held_translation = None;
+            self.author_end_gesture();
+            if self.steering && self.author_gesture.is_none() {
+                self.author_gesture = Some(Gesture::new(self.author_pose, None));
+            }
+        }
+    }
+
+    /// Drawing time of the end of the program, used as the default for `AT`.
+    fn author_pose_time(&self) -> f32 {
+        self.timeline.end_pose_time()
+    }
+
+    fn handle_author_dialog_keys(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            let dialog = self.author_dialog.take();
+            if matches!(dialog, Some(AuthorDialog::Repeat { .. })) {
+                self.author_status = Some("Záznam vzoru pokračuje.".to_string());
+            }
+            return;
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if let Some(AuthorDialog::Event {
+            mode, mode_keys, ..
+        }) = &mut self.author_dialog
+        {
+            if *mode_keys {
+                if ctx.input(|input| input.key_pressed(egui::Key::Num1)) {
+                    *mode = EventMode::Before;
+                    *mode_keys = false;
+                } else if ctx.input(|input| input.key_pressed(egui::Key::Num2)) {
+                    *mode = EventMode::After;
+                    *mode_keys = false;
+                }
+            }
+        }
+    }
+
+    fn author_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.author_dialog.take() else {
+            return;
+        };
+        let materials: Vec<String> = self
+            .project
+            .materials
+            .iter()
+            .map(|material| material.name.clone())
+            .collect();
+        let layers = self.editor_model.target_names(TargetKind::Layer);
+        let points = self.editor_model.target_names(TargetKind::Point);
+        let strokes = self.editor_model.target_names(TargetKind::Stroke);
+        let mut outcome = DialogOutcome::None;
+        let title = match &dialog {
+            AuthorDialog::Teleport { .. } => "Přesun na souřadnice",
+            AuthorDialog::Wait { .. } => "Čekat",
+            AuthorDialog::Repeat { .. } => "Počet opakování",
+            AuthorDialog::Layer { .. } => "Vrstva",
+            AuthorDialog::Event { .. } => "Materiál v čase",
+        };
+        egui::Window::new(title)
+            .id(egui::Id::new("author_dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| match &mut dialog {
+                AuthorDialog::Teleport { x, y, z, error } => {
+                    ui.label("X / Y / Z");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(x).desired_width(72.0));
+                        ui.add(egui::TextEdit::singleline(y).desired_width(72.0));
+                        ui.add(egui::TextEdit::singleline(z).desired_width(72.0));
+                    });
+                    if let Some(error) = error {
+                        ui.label(
+                            egui::RichText::new(error.as_str()).color(egui::Color32::DARK_RED),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Přesunout").clicked() {
+                            match (
+                                text::parse_number(x),
+                                text::parse_number(y),
+                                text::parse_number(z),
+                            ) {
+                                (Some(x), Some(y), Some(z)) => {
+                                    outcome = DialogOutcome::Teleport(glam::Vec3::new(x, y, z))
+                                }
+                                _ => *error = Some("Zadejte platná čísla.".to_string()),
+                            }
+                        }
+                        if ui.button("Zrušit").clicked() {
+                            outcome = DialogOutcome::Close;
+                        }
+                    });
+                }
+                AuthorDialog::Wait { seconds, error } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Doba (s)");
+                        ui.add(egui::TextEdit::singleline(seconds).desired_width(80.0));
+                    });
+                    if let Some(error) = error {
+                        ui.label(
+                            egui::RichText::new(error.as_str()).color(egui::Color32::DARK_RED),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Vložit čekání").clicked() {
+                            match text::parse_number(seconds) {
+                                Some(value) if value >= 0.0 => outcome = DialogOutcome::Wait(value),
+                                _ => {
+                                    *error =
+                                        Some("Zadejte nezápornou dobu v sekundách.".to_string())
+                                }
+                            }
+                        }
+                        if ui.button("Zrušit").clicked() {
+                            outcome = DialogOutcome::Close;
+                        }
+                    });
+                }
+                AuthorDialog::Repeat { count, error } => {
+                    ui.label("Počet opakování (celkem)");
+                    ui.add(egui::TextEdit::singleline(count).desired_width(80.0));
+                    if let Some(error) = error {
+                        ui.label(
+                            egui::RichText::new(error.as_str()).color(egui::Color32::DARK_RED),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Vložit opakování").clicked() {
+                            match count.trim().parse::<usize>() {
+                                Ok(value) if value >= 1 => outcome = DialogOutcome::Repeat(value),
+                                _ => *error = Some("Zadejte celé číslo od 1.".to_string()),
+                            }
+                        }
+                        if ui.button("Zpět k záznamu").clicked() {
+                            outcome = DialogOutcome::Close;
+                        }
+                    });
+                }
+                AuthorDialog::Layer { name, error } => {
+                    if !layers.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label("Existující");
+                            egui::ComboBox::from_id_source("author_layer_pick")
+                                .selected_text(name.clone())
+                                .show_ui(ui, |ui| {
+                                    for candidate in &layers {
+                                        if ui
+                                            .selectable_label(name == candidate, candidate)
+                                            .clicked()
+                                        {
+                                            *name = candidate.clone();
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Název");
+                        ui.add(egui::TextEdit::singleline(name).desired_width(160.0));
+                    });
+                    if let Some(error) = error {
+                        ui.label(
+                            egui::RichText::new(error.as_str()).color(egui::Color32::DARK_RED),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Použít vrstvu").clicked() {
+                            let value = name.trim().to_string();
+                            if value.is_empty() {
+                                *error = Some("Zadejte název vrstvy.".to_string());
+                            } else {
+                                outcome = DialogOutcome::Layer(value);
+                            }
+                        }
+                        if ui.button("Zrušit").clicked() {
+                            outcome = DialogOutcome::Close;
+                        }
+                    });
+                }
+                AuthorDialog::Event {
+                    mode,
+                    magnitude,
+                    target,
+                    name,
+                    material,
+                    mode_keys,
+                    error,
+                } => {
+                    ui.label("Kdy");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(*mode == EventMode::At, "V čase")
+                            .clicked()
+                        {
+                            *mode = EventMode::At;
+                        }
+                        if ui
+                            .selectable_label(*mode == EventMode::Before, "Dříve")
+                            .clicked()
+                        {
+                            *mode = EventMode::Before;
+                        }
+                        if ui
+                            .selectable_label(*mode == EventMode::After, "Později")
+                            .clicked()
+                        {
+                            *mode = EventMode::After;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("V čase · 1 Dříve · 2 Později")
+                            .small()
+                            .color(BURGUNDY),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(match mode {
+                            EventMode::At => "Čas (s)",
+                            EventMode::Before => "O kolik dříve (s)",
+                            EventMode::After => "O kolik později (s)",
+                        });
+                        let response =
+                            ui.add(egui::TextEdit::singleline(magnitude).desired_width(80.0));
+                        if response.has_focus() {
+                            *mode_keys = false;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Cíl");
+                        let mut selected = *target;
+                        egui::ComboBox::from_id_source("author_event_target")
+                            .selected_text(target_label(selected))
+                            .show_ui(ui, |ui| {
+                                for candidate in
+                                    [TargetKind::Point, TargetKind::Stroke, TargetKind::Layer]
+                                {
+                                    if ui
+                                        .selectable_label(
+                                            selected == candidate,
+                                            target_label(candidate),
+                                        )
+                                        .clicked()
+                                    {
+                                        selected = candidate;
+                                    }
+                                }
+                            });
+                        if selected != *target {
+                            let names = match selected {
+                                TargetKind::Point => &points,
+                                TargetKind::Stroke => &strokes,
+                                TargetKind::Layer => &layers,
+                            };
+                            if let Some(first) = names.first() {
+                                *target = selected;
+                                *name = first.clone();
+                            }
+                        }
+                    });
+                    let names = match *target {
+                        TargetKind::Point => &points,
+                        TargetKind::Stroke => &strokes,
+                        TargetKind::Layer => &layers,
+                    };
+                    if names.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Žádný cíl tohoto typu zatím neexistuje.")
+                                .color(egui::Color32::DARK_RED),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("Název");
+                            egui::ComboBox::from_id_source("author_event_name")
+                                .selected_text(name.clone())
+                                .show_ui(ui, |ui| {
+                                    for candidate in names {
+                                        if ui
+                                            .selectable_label(name == candidate, candidate)
+                                            .clicked()
+                                        {
+                                            *name = candidate.clone();
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Materiál");
+                        material_combo(ui, "author_event_material", &materials, material);
+                    });
+                    if let Some(error) = error {
+                        ui.label(
+                            egui::RichText::new(error.as_str()).color(egui::Color32::DARK_RED),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Vložit událost").clicked() {
+                            match text::parse_number(magnitude) {
+                                Some(value) if value >= 0.0 => {
+                                    outcome = DialogOutcome::Event {
+                                        mode: *mode,
+                                        magnitude: value,
+                                        target: *target,
+                                        name: name.clone(),
+                                        material: material.clone(),
+                                    }
+                                }
+                                _ => {
+                                    *error =
+                                        Some("Zadejte nezáporný čas, čárku i tečku.".to_string())
+                                }
+                            }
+                        }
+                        if ui.button("Zrušit").clicked() {
+                            outcome = DialogOutcome::Close;
+                        }
+                    });
+                }
+            });
+
+        match outcome {
+            DialogOutcome::None => self.author_dialog = Some(dialog),
+            DialogOutcome::Close => {
+                if matches!(dialog, AuthorDialog::Repeat { .. }) {
+                    self.author_status = Some("Záznam vzoru pokračuje.".to_string());
+                }
+            }
+            DialogOutcome::Teleport(position) => match self.author_teleport(position) {
+                Ok(()) => self.author_status = Some("Přesunuto na souřadnice.".to_string()),
+                Err(message) => {
+                    self.author_dialog = Some(dialog);
+                    self.dialog_error(message);
+                }
+            },
+            DialogOutcome::Wait(seconds) => {
+                let _ = self.author_insert(vec![Command::Wait { seconds }]);
+                if self.author_capture.is_none() {
+                    self.author_pose = self.timeline.end_pose();
+                }
+            }
+            DialogOutcome::Repeat(count) => self.author_finish_recording(count),
+            DialogOutcome::Layer(name) => {
+                let _ = self.author_insert(vec![Command::Layer { name }]);
+            }
+            DialogOutcome::Event {
+                mode,
+                magnitude,
+                target,
+                name,
+                material,
+            } => {
+                let command = authoring::material_event(mode, magnitude, target, &name, &material);
+                let _ = self.author_insert(vec![command]);
+            }
+        }
     }
 }
 
@@ -2210,8 +3423,9 @@ mod tests {
     use super::{
         next_boundary, source_span_char_range, timeline_ruler_x, App, InsertMode, PaletteTile,
     };
-    use wisp_shader_creator::dsl::{Command, SourceSpan};
+    use wisp_shader_creator::dsl::{Command, Direction, SourceSpan};
     use wisp_shader_creator::program::Project;
+    use wisp_shader_creator::timeline::evaluate;
 
     #[test]
     fn invalid_timeline_draft_preserves_the_last_valid_editor_model() {
@@ -2489,6 +3703,230 @@ mod tests {
 
         let rewound = evaluate(&app.timeline, 0.25);
         assert_eq!(rewound.point_material("origin"), "cyan");
+    }
+
+    fn tap(app: &mut App, key: egui::Key) {
+        app.author_press(key);
+        app.advance_authoring(0.02);
+        app.author_release(key);
+    }
+
+    #[test]
+    fn tab_point_and_space_trail_create_independent_objects() {
+        let mut app = App::new();
+        app.set_project(Project::empty());
+
+        app.author_press(egui::Key::Tab);
+        app.author_press(egui::Key::Space);
+        tap(&mut app, egui::Key::W);
+        app.author_press(egui::Key::Space);
+
+        let commands: Vec<Command> = app
+            .editor_model
+            .program()
+            .statements
+            .iter()
+            .map(|statement| statement.command.clone())
+            .collect();
+        assert!(matches!(commands[0], Command::Point { .. }));
+        assert!(matches!(commands[1], Command::BeginStroke { .. }));
+        assert!(matches!(
+            commands[2],
+            Command::Move {
+                direction: Direction::Forward,
+                ..
+            }
+        ));
+        assert!(matches!(commands[3], Command::EndStroke));
+        assert_eq!(commands.len(), 4, "a point is not the start of a trail");
+
+        let before = evaluate(&app.timeline, app.timeline.scene_end());
+        let stroke_material = before.strokes[0].material.clone();
+        let point_name = match &commands[0] {
+            Command::Point { name, .. } => name.clone(),
+            _ => unreachable!(),
+        };
+        app.edit_tile_command(
+            &[0],
+            Command::Point {
+                name: point_name.clone(),
+                material: "pink".to_string(),
+            },
+        );
+        let after = evaluate(&app.timeline, app.timeline.scene_end());
+        assert_eq!(after.point_material(&point_name), "pink");
+        assert_eq!(after.strokes[0].material, stroke_material);
+    }
+
+    #[test]
+    fn recorded_keyboard_pattern_becomes_one_repeat_block_without_an_extra_pass() {
+        let mut app = App::new();
+        app.set_project(Project::empty());
+
+        app.author_press(egui::Key::Space);
+        app.author_press(egui::Key::R);
+        tap(&mut app, egui::Key::W);
+        app.author_press(egui::Key::A);
+        tap(&mut app, egui::Key::O);
+        app.author_press(egui::Key::R);
+        app.author_finish_recording(12);
+        app.author_press(egui::Key::Space);
+
+        let statements = &app.editor_model.program().statements;
+        assert_eq!(statements.len(), 3, "one stroke and one repeat block");
+        assert!(matches!(statements[0].command, Command::BeginStroke { .. }));
+        assert!(matches!(statements[2].command, Command::EndStroke));
+        let Command::Repeat { count, body } = &statements[1].command else {
+            panic!("expected REPEAT, got {:?}", statements[1].command);
+        };
+        assert_eq!(*count, 12);
+        assert_eq!(body.len(), 3);
+        assert!(matches!(
+            body[0].command,
+            Command::Move {
+                direction: Direction::Forward,
+                ..
+            }
+        ));
+        assert!(
+            matches!(body[1].command, Command::Yaw { degrees } if (degrees - 15.0).abs() < 1e-4)
+        );
+        assert!(matches!(
+            body[2].command,
+            Command::Move {
+                direction: Direction::Up,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn teleport_is_refused_inside_a_trail_and_leaves_it_untouched() {
+        let mut app = App::new();
+        app.set_project(Project::empty());
+        app.author_press(egui::Key::Space);
+        let before = app.project.source.clone();
+
+        assert!(app.author_teleport(glam::Vec3::new(1.0, 2.0, 3.0)).is_err());
+        assert_eq!(app.project.source, before);
+    }
+
+    #[test]
+    fn leaving_first_person_restores_the_orbit_camera_and_toggle() {
+        let mut app = App::new();
+        app.camera.yaw = 1.234;
+        app.camera.pitch = 0.5;
+        app.authoring_enabled = false;
+
+        app.enter_flight();
+        assert!(app.flying);
+        assert!(app.authoring_enabled);
+        app.exit_flight();
+
+        assert!(!app.flying);
+        assert!(!app.authoring_enabled);
+        assert_eq!(app.camera.yaw, 1.234);
+        assert_eq!(app.camera.pitch, 0.5);
+    }
+
+    #[test]
+    fn mouse_steering_is_inverted_and_turning_without_w_does_not_translate() {
+        let mut app = App::new();
+        app.set_project(Project::empty());
+        app.enter_flight();
+        app.start_steering();
+        app.raw_mouse = glam::Vec2::new(0.0, 40.0);
+        app.advance_authoring(0.1);
+        assert!(
+            app.author_pose.heading.z > 0.0,
+            "pulling the mouse toward the user must raise the nose"
+        );
+        app.stop_steering();
+        assert!(app.editor_model.program().statements.iter().any(
+            |statement| matches!(statement.command, Command::Pitch { degrees } if degrees > 0.0)
+        ));
+
+        let mut turn_only = App::new();
+        turn_only.set_project(Project::empty());
+        turn_only.enter_flight();
+        let start = turn_only.author_pose.position;
+        turn_only.start_steering();
+        turn_only.raw_mouse = glam::Vec2::new(30.0, 0.0);
+        turn_only.advance_authoring(0.1);
+        turn_only.stop_steering();
+        assert!(turn_only.author_pose.position.distance(start) < 1e-5);
+        assert!(turn_only.author_pose.heading.dot(glam::Vec3::Y) < 0.999);
+    }
+
+    #[test]
+    fn keyboard_arrows_keep_nose_up_and_nose_down() {
+        let mut app = App::new();
+        app.set_project(Project::empty());
+        app.author_press(egui::Key::ArrowUp);
+        assert!(app.author_pose.heading.z > 0.0);
+        app.author_press(egui::Key::ArrowDown);
+        assert!(app.author_pose.heading.z.abs() < 1e-4);
+    }
+
+    #[test]
+    fn held_translation_key_owns_the_movement_until_release() {
+        let mut app = App::new();
+        app.set_project(Project::empty());
+        app.author_press(egui::Key::W);
+        app.author_press(egui::Key::O);
+        app.advance_authoring(0.1);
+        app.author_release(egui::Key::O);
+        app.author_release(egui::Key::W);
+
+        let commands = &app.editor_model.program().statements;
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            commands[0].command,
+            Command::Move {
+                direction: Direction::Forward,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_long_straight_hold_is_one_movement_command() {
+        let mut app = App::new();
+        app.set_project(Project::empty());
+        app.author_press(egui::Key::W);
+        for _ in 0..20 {
+            app.advance_authoring(0.1);
+        }
+        app.author_release(egui::Key::W);
+
+        let statements = &app.editor_model.program().statements;
+        assert_eq!(statements.len(), 1);
+        match statements[0].command {
+            Command::Move {
+                distance, duration, ..
+            } => {
+                assert!((distance - 2.0).abs() < 1e-4);
+                assert!((duration - 2.0).abs() < 1e-4);
+            }
+            ref other => panic!("expected one movement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn canceling_a_gesture_restores_the_starting_pose_without_editing_the_program() {
+        let mut app = App::new();
+        app.set_project(Project::empty());
+        app.enter_flight();
+        let start = app.author_pose;
+        app.author_press(egui::Key::W);
+        app.advance_authoring(0.8);
+        assert!(app.author_pose.position.distance(start.position) > 0.5);
+
+        app.cancel_gesture();
+        app.author_release(egui::Key::W);
+
+        assert!(app.project.source.is_empty());
+        assert_eq!(app.author_pose.position, start.position);
     }
 
     #[test]
