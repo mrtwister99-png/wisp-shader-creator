@@ -45,6 +45,7 @@ mod tests {
                 material: String::new(),
                 position: Vec3::splat(4.0),
                 birth: 0.0,
+                order: 1,
             }],
             strokes: Vec::new(),
             active_movement: None,
@@ -71,6 +72,12 @@ mod tests {
                 end: 1.0,
                 from: Vec3::ZERO,
                 to: Vec3::new(4.0, 0.0, 0.0),
+                span: crate::dsl::SourceSpan {
+                    start: 0,
+                    end: 0,
+                    line: 1,
+                    column: 1,
+                },
             }),
         };
         let camera = Camera::default();
@@ -557,6 +564,23 @@ fn build_scene_vertices(
         if point.material.is_empty() || hidden_layers.iter().any(|layer| layer == &point.layer) {
             continue;
         }
+        let material_id = material_ids
+            .get(point.material.as_str())
+            .copied()
+            .unwrap_or(-1.0);
+        // Outer ring in the point's actual material color. The Wisp can stand
+        // exactly on the point, so the ring keeps the material readable
+        // around it without moving either object.
+        append_circle_with_inputs(
+            &mut vertices,
+            point.position,
+            0.34,
+            material_color(&point.material),
+            camera,
+            (scene_time - point.birth).max(0.0),
+            0.0,
+            material_id,
+        );
         append_circle(
             &mut vertices,
             point.position,
@@ -577,10 +601,6 @@ fn build_scene_vertices(
             0.0,
             -1.0,
         );
-        let material_id = material_ids
-            .get(point.material.as_str())
-            .copied()
-            .unwrap_or(-1.0);
         append_circle_with_inputs(
             &mut vertices,
             point.position,

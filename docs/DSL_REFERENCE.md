@@ -50,6 +50,13 @@ jako `REPEAT`; uzavírací `}` patří na samostatný řádek.
 - Událost před časem nula nebo před vznikem cílového objektu či vrstvy způsobí
   chybu kompilace.
 - Události se vyhodnocují v čase a při shodě času v pořadí rozbaleného zdroje.
+- Objekt vytvořený ve stejném čase musí být ve zdroji **před** událostí, která
+  ho mění. `POINT p MATERIAL cyan` následované `AT 0 SET POINT p MATERIAL pink`
+  je platné; obrácené pořadí (`AT 0 …` před vytvořením bodu) skončí diagnostikou
+  `event target … is created at the same time but after the event`.
+- Kompilátor je jediná autorita času. UI ani dlaždice čas nepřepočítávají,
+  pouze zobrazují resolved hodnoty z kompilátoru (skutečný čas události, počet
+  a rozsah opakování, rozsah pohybu).
 - Při události vrstvy se změní pouze objekty vrstvy, které už v jejím čase
   existovaly. Objekt vytvořený později si ponechá svůj původní materiál.
 - `GOTO` změní pozici Wispa okamžitě v čase kreslicího kurzoru; seekování před
@@ -72,6 +79,10 @@ WAIT 3
 
 Ukázka definuje scénu do času 5 s; událost bodu nastane v čase 0,5 s.
 Při zpětném scrubbingu se materiálové události znovu vyhodnocují z počátku.
+
+Příkaz `OFFSET -1.5 SET POINT origin MATERIAL pink` je kanonický zápis
+relativní události; zdroj ukázky používá právě tento tvar a testy jej kompilují
+přímo z `Project::late_spark()`.
 
 ## Opakování a limity
 

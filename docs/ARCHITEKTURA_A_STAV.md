@@ -28,13 +28,21 @@ vnořených `REPEAT` bloků. Vynucuje limity expanze, geometrie a hloubky.
 
 Drží kanonický `Program`, formátuje jej zpět do zdroje, vytváří kategorizované
 tiles s vnořenými cestami a rozsahem zdroje a poskytuje editaci, vkládání,
-přesun, mazání a zachování posledního validního programu.
+přesun, mazání a zachování posledního validního programu. Tah a `Opakovat` jsou
+atomické skupiny: `stroke_bounds` určí celý rozsah, přesun i smazání vezmou
+celou skupinu a vložení za tah skončí až za `END_STROKE`. `unique_name`
+vytváří jednoznačné názvy, `rename_target` atomicky přejmenuje cíl i všechny
+odkazy v událostech a odmítne obsazený název.
 
 ### `src/timeline.rs`
 
-Kompiluje AST do pohybů, bodů, tahů, událostí a časových hranic. Evaluace
-rekonstruuje polohu Wispa, částečný tah a materiály pro libovolný scénický čas,
-včetně zpětného seeku a `GOTO`.
+Kompiluje AST do pohybů, bodů, tahů, událostí a časových hranic. Každý objekt
+a událost nese pořadí v rozbaleném zdroji (`order`) a zdrojový rozsah (`span`).
+Kompilátor je jediná autorita času: při shodě časů rozhoduje pořadí zdroje,
+vytvoření objektu musí předcházet události, která ho mění, a resolved časy
+vydává přes `timings_for_span`, `movement_for_span` a `event_times_for_span`.
+Evaluace rekonstruuje polohu Wispa, částečný tah a materiály pro libovolný
+scénický čas, včetně zpětného seeku a `GOTO`.
 
 ### `src/material.rs`
 
@@ -55,13 +63,22 @@ nezávislé na stavu parseru.
 
 ### `src/program.rs`
 
-Definuje serializovatelný projekt verze 1, kameru, viditelnost vrstev a
-ukázkové programy The Late Spark a Neon Helix.
+Definuje serializovatelný projekt verze 1, kameru, viditelnost vrstev,
+prázdný projekt `Nový projekt` a ukázkové programy The Late Spark a Neon Helix.
+
+### `src/text.rs`
+
+Společné pomocníky pro české uživatelské texty: formátování desetinné čárky,
+sekund, čísel pro DSL/JSON s tečkou a tolerantní parsování vstupu s čárkou i
+tečkou.
 
 ### `src/main.rs`
 
 Vytvoří Winit okno a spojuje editor, transport, viewport, vrstvy, materiály,
-kameru a lokální načítání/ukládání JSON.
+kameru a lokální načítání/ukládání JSON. Pravý inspektor se alokuje před
+`CentralPanel`, takže klikání a kolečko v panelu nikdy nepohnou kamerou.
+Rozhraní je české; dlaždice se kreslí z klonovaného AST a akce se sbírají jako
+`TileAction`, odmítnutá akce se hlásí odděleně od neplatného ručního zdroje.
 
 ## Timeline, scéna a kamera
 
@@ -87,11 +104,20 @@ kamery. Načítání připravuje a validuje veškerý obsah před aktualizací o
 projektu; neznámá verze, neplatná kamera, zdroj nebo materiál stav projektu
 nepřepíše. Soubor je nyní pevně `wisp-project.json` v pracovním adresáři.
 
+## Stav a ověření
+
+Fáze 2 (Wisp 1.1) je implementovaná: prázdný projekt, typovaná paleta, skupiny,
+plný inspektor, české texty, pořadí stejných časů a resolved časy. Poslední
+běh `cargo fmt --all -- --check`, `cargo check --locked` a
+`cargo test --locked` prošel s 85 testy a 0 selháními; `cargo run` otevřel
+nativní okno. Ruční myší průchod nebyl proveden.
+
 ## Známá omezení
 
-- Paleta a formuláře pokrývají běžný tile workflow, ne každý parametr každého
-  DSL příkazu; plná editace je dostupná ve zdroji.
+- Inspektor pokrývá všechny příkazy, ale některá pole nabízejí jen hodnoty,
+  které DSL přijímá; plná editace zůstává ve zdroji.
 - Tile mutace znovu formátuje AST a může odstranit komentáře.
 - Save/Load nemají dialog pro výběr cesty.
+- Přesouvání dlaždic je řešeno tlačítky a zkratkami, ne drag-and-dropem.
 - Automatizované testy nepokrývají ruční vizuální kontrolu v každém DPI a GPU
   backendu; před vydáním je nutný native-window smoke test.

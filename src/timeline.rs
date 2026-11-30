@@ -11,6 +11,7 @@ pub struct Movement {
     pub end: f32,
     pub from: Vec3,
     pub to: Vec3,
+    pub span: SourceSpan,
 }
 
 #[derive(Clone, Debug)]
@@ -26,6 +27,7 @@ pub struct Stroke {
     pub name: String,
     pub layer: String,
     pub material: String,
+    pub order: usize,
     pub vertices: Vec<StrokeVertex>,
 }
 
@@ -36,6 +38,9 @@ pub struct Point {
     pub material: String,
     pub position: Vec3,
     pub birth: f32,
+    /// Position of the creating command in expanded source order. At equal
+    /// scene times an object only exists for events that come later.
+    pub order: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +57,27 @@ pub struct Event {
 struct Layer {
     name: String,
     birth: f32,
+    order: usize,
+}
+
+/// Resolved timing of one expanded source statement, exposed to the tile
+/// inspector so the UI never recomputes timing on its own.
+#[derive(Clone, Debug)]
+pub struct StatementTiming {
+    pub span: SourceSpan,
+    pub order: usize,
+    /// Drawing cursor before the command.
+    pub cursor_before: f32,
+    /// Drawing cursor after the command.
+    pub cursor_after: f32,
+    /// Resolved scene time of an AT/OFFSET event.
+    pub event_time: Option<f32>,
+}
+
+impl StatementTiming {
+    pub fn is_event(&self) -> bool {
+        self.event_time.is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +96,7 @@ pub struct Timeline {
     events: Vec<Event>,
     boundaries: Vec<f32>,
     layers: Vec<Layer>,
+    timings: Vec<StatementTiming>,
 }
 
 impl Timeline {
@@ -99,6 +126,28 @@ impl Timeline {
 
     pub fn layer_names(&self) -> impl Iterator<Item = &str> {
         self.layers.iter().map(|layer| layer.name.as_str())
+    }
+
+    /// Resolved timings of every expansion of the statement at `span`.
+    pub fn timings_for_span(&self, span: SourceSpan) -> Vec<&StatementTiming> {
+        self.timings
+            .iter()
+            .filter(|timing| timing.span == span)
+            .collect()
+    }
+
+    /// The movement command registered for the statement at `span`.
+    pub fn movement_for_span(&self, span: SourceSpan) -> Option<&Movement> {
+        self.movements.iter().find(|movement| movement.span == span)
+    }
+
+    /// Scene times of the events produced by the statement at `span`.
+    pub fn event_times_for_span(&self, span: SourceSpan) -> Vec<f32> {
+        self.events
+            .iter()
+            .filter(|event| event.span == span)
+            .map(|event| event.time)
+            .collect()
     }
 }
 
@@ -143,6 +192,7 @@ struct Compiler {
     events: Vec<Event>,
     boundaries: Vec<f32>,
     layers: Vec<Layer>,
+    timings: Vec<StatementTiming>,
     expanded_order: usize,
     geometry_vertices: usize,
 }
@@ -166,7 +216,9 @@ impl Compiler {
             layers: vec![Layer {
                 name: "default".to_string(),
                 birth: 0.0,
+                order: 0,
             }],
+            timings: Vec::new(),
             expanded_order: 0,
             geometry_vertices: 0,
         }
@@ -181,7 +233,10 @@ impl Compiler {
 
     fn compile_statements(&mut self, statements: &[dsl::Statement]) -> Result<(), Diagnostic> {
         for statement in statements {
+            let cursor_before = self.cursor;
             self.expanded_order += 1;
+            let statement_order = self.expanded_order;
+            let mut event_time = None;
             match &statement.command {
                 Command::Repeat { count, body } => {
                     for _ in 0..*count {
@@ -194,6 +249,7 @@ impl Compiler {
                         self.layers.push(Layer {
                             name: name.clone(),
                             birth: self.cursor,
+                            order: statement_order,
                         });
                     }
                     self.boundaries.push(self.cursor);
@@ -219,6 +275,7 @@ impl Compiler {
                         material: material.clone(),
                         position: self.position,
                         birth: self.cursor,
+                        order: statement_order,
                     });
                     self.geometry_vertices = self.geometry_vertices.saturating_add(1);
                     self.boundaries.push(self.cursor);
@@ -233,6 +290,7 @@ impl Compiler {
                         name: name.clone(),
                         layer: self.active_layer.clone(),
                         material: material.clone(),
+                        order: statement_order,
                         vertices: vec![StrokeVertex {
                             position: self.position,
                             birth: self.cursor,
@@ -285,6 +343,7 @@ impl Compiler {
                         end: end_time,
                         from,
                         to,
+                        span: statement.span,
                     };
                     self.movements.push(movement.clone());
                     self.position_actions.push(PositionAction::Move(movement));
@@ -339,6 +398,7 @@ impl Compiler {
                             "Event time must be finite and at or after zero",
                         ));
                     }
+                    event_time = Some(time);
                     self.events.push(Event {
                         time,
                         kind: *target,
@@ -357,31 +417,43 @@ impl Compiler {
                     format!("geometry limit of {MAX_GEOMETRY} vertices exceeded"),
                 ));
             }
+
+            self.timings.push(StatementTiming {
+                span: statement.span,
+                order: statement_order,
+                cursor_before,
+                cursor_after: self.cursor,
+                event_time,
+            });
         }
         Ok(())
     }
 
     fn validate_events(&self) -> Result<(), Diagnostic> {
         for event in &self.events {
-            let target_birth = match event.kind {
+            let target = match event.kind {
                 TargetKind::Point => self
                     .points
                     .iter()
                     .find(|point| point.name == event.name)
-                    .map(|point| point.birth),
+                    .map(|point| (point.birth, point.order)),
                 TargetKind::Stroke => self
                     .strokes
                     .iter()
                     .find(|stroke| stroke.name == event.name)
-                    .and_then(|stroke| stroke.vertices.first())
-                    .map(|vertex| vertex.birth),
+                    .map(|stroke| {
+                        (
+                            stroke.vertices.first().map_or(0.0, |vertex| vertex.birth),
+                            stroke.order,
+                        )
+                    }),
                 TargetKind::Layer => self
                     .layers
                     .iter()
                     .find(|layer| layer.name == event.name)
-                    .map(|layer| layer.birth),
+                    .map(|layer| (layer.birth, layer.order)),
             };
-            let Some(birth) = target_birth else {
+            let Some((birth, creation_order)) = target else {
                 return Err(Diagnostic {
                     message: format!(
                         "event target {:?} `{}` does not exist",
@@ -393,6 +465,15 @@ impl Compiler {
             if event.time < birth {
                 return Err(Diagnostic {
                     message: format!("event target `{}` is created after event time", event.name),
+                    span: event.span,
+                });
+            }
+            if event.time == birth && creation_order > event.order {
+                return Err(Diagnostic {
+                    message: format!(
+                        "event target `{}` is created at the same time but after the event; move the creating command before the event",
+                        event.name
+                    ),
                     span: event.span,
                 });
             }
@@ -461,6 +542,7 @@ pub fn compile(program: &Program) -> Result<Timeline, Vec<Diagnostic>> {
         events: compiler.events,
         boundaries: compiler.boundaries,
         layers: compiler.layers,
+        timings: compiler.timings,
     })
 }
 
@@ -479,6 +561,12 @@ pub fn compile_source(source: &str) -> Result<Timeline, String> {
             .collect::<Vec<_>>()
             .join("\n")
     })
+}
+
+/// At the same scene time an object exists for an event only when its creating
+/// command comes before the event in expanded source order.
+fn created_before_event(birth: f32, order: usize, event: &Event) -> bool {
+    birth < event.time || (birth == event.time && order < event.order)
 }
 
 fn position_at(timeline: &Timeline, time: f32) -> Vec3 {
@@ -538,6 +626,7 @@ fn visible_stroke(stroke: &Stroke, time: f32) -> Option<Stroke> {
         name: stroke.name.clone(),
         layer: stroke.layer.clone(),
         material: stroke.material.clone(),
+        order: stroke.order,
         vertices: visible,
     })
 }
@@ -563,28 +652,35 @@ pub fn evaluate(timeline: &Timeline, scene_time: f32) -> SceneState {
     for event in timeline.events.iter().filter(|event| event.time <= time) {
         match event.kind {
             TargetKind::Point => {
-                if let Some(point) = points.iter_mut().find(|point| point.name == event.name) {
+                if let Some(point) = points.iter_mut().find(|point| {
+                    point.name == event.name
+                        && created_before_event(point.birth, point.order, event)
+                }) {
                     point.material.clone_from(&event.material);
                 }
             }
             TargetKind::Stroke => {
-                if let Some(stroke) = strokes.iter_mut().find(|stroke| stroke.name == event.name) {
+                if let Some(stroke) = strokes.iter_mut().find(|stroke| {
+                    stroke.name == event.name
+                        && stroke.vertices.first().is_some_and(|vertex| {
+                            created_before_event(vertex.birth, stroke.order, event)
+                        })
+                }) {
                     stroke.material.clone_from(&event.material);
                 }
             }
             TargetKind::Layer => {
-                for point in points
-                    .iter_mut()
-                    .filter(|point| point.layer == event.name && point.birth <= event.time)
-                {
+                for point in points.iter_mut().filter(|point| {
+                    point.layer == event.name
+                        && created_before_event(point.birth, point.order, event)
+                }) {
                     point.material.clone_from(&event.material);
                 }
                 for stroke in strokes.iter_mut().filter(|stroke| {
                     stroke.layer == event.name
-                        && stroke
-                            .vertices
-                            .first()
-                            .is_some_and(|vertex| vertex.birth <= event.time)
+                        && stroke.vertices.first().is_some_and(|vertex| {
+                            created_before_event(vertex.birth, stroke.order, event)
+                        })
                 }) {
                     stroke.material.clone_from(&event.material);
                 }

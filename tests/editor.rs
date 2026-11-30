@@ -1,5 +1,5 @@
 use wisp_shader_creator::{
-    dsl::{Command, Direction},
+    dsl::{Command, Direction, TargetKind},
     editor::{EditorModel, TileCategory},
 };
 
@@ -226,4 +226,132 @@ fn late_spark_can_be_rebuilt_through_ast_tile_operations() {
     assert_eq!(timeline.scene_end(), 5.0);
     assert_eq!(half_second.points[0].material, "pink");
     assert_eq!(one_and_half_seconds.strokes[0].material, "pulse");
+}
+
+#[test]
+fn default_names_stay_unique_for_repeated_palette_clicks() {
+    let mut editor = EditorModel::from_source("").unwrap();
+    for _ in 0..2 {
+        let name = editor.unique_name(TargetKind::Point, "origin");
+        editor
+            .append(Command::Point {
+                name,
+                material: "cyan".to_string(),
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        editor.target_names(TargetKind::Point),
+        ["origin", "origin2"]
+    );
+
+    let mut editor = EditorModel::from_source("").unwrap();
+    for _ in 0..2 {
+        let name = editor.unique_name(TargetKind::Stroke, "ribbon");
+        editor
+            .append_many(vec![
+                Command::BeginStroke {
+                    name,
+                    material: "cyan".to_string(),
+                },
+                Command::EndStroke,
+            ])
+            .unwrap();
+    }
+    assert_eq!(
+        editor.target_names(TargetKind::Stroke),
+        ["ribbon", "ribbon2"]
+    );
+}
+
+#[test]
+fn empty_stroke_accepts_a_move_before_any_child_exists() {
+    let mut editor = EditorModel::from_source("WAIT 1").unwrap();
+    editor
+        .insert_after_many(
+            &[0],
+            vec![
+                Command::BeginStroke {
+                    name: "ribbon".to_string(),
+                    material: "cyan".to_string(),
+                },
+                Command::EndStroke,
+            ],
+        )
+        .unwrap();
+
+    let first = editor
+        .insert_into(
+            &[1],
+            Command::Move {
+                direction: Direction::Down,
+                distance: 10.0,
+                duration: 2.0,
+            },
+        )
+        .unwrap();
+    assert_eq!(first, vec![2]);
+    assert!(matches!(
+        editor.program().statements[2].command,
+        Command::Move { .. }
+    ));
+    assert!(matches!(
+        editor.program().statements[3].command,
+        Command::EndStroke
+    ));
+}
+
+#[test]
+fn empty_repeat_accepts_a_child_as_its_first_step() {
+    let mut editor = EditorModel::from_source("REPEAT 2 {\n}").unwrap();
+    let path = editor
+        .insert_into(&[0], Command::Wait { seconds: 1.0 })
+        .unwrap();
+    assert_eq!(path, vec![0, 0]);
+    assert_eq!(editor.tiles().len(), 2);
+}
+
+#[test]
+fn deleting_a_stroke_removes_the_whole_group_atomically() {
+    let source = "WAIT 1\nBEGIN_STROKE ribbon MATERIAL cyan\nDOWN 10 OVER 2\nEND_STROKE\nWAIT 3";
+    let mut editor = EditorModel::from_source(source).unwrap();
+
+    editor.delete_command(&[3]).unwrap();
+    assert_eq!(editor.source(), "WAIT 1\nWAIT 3\n");
+
+    let mut editor = EditorModel::from_source(source).unwrap();
+    editor.delete_command(&[1]).unwrap();
+    assert_eq!(editor.source(), "WAIT 1\nWAIT 3\n");
+}
+
+#[test]
+fn moving_a_stroke_moves_its_whole_group() {
+    let source = "WAIT 1\nBEGIN_STROKE ribbon MATERIAL cyan\nDOWN 10 OVER 2\nEND_STROKE\nWAIT 3";
+    let mut editor = EditorModel::from_source(source).unwrap();
+
+    editor.move_command(&[1], &[4]).unwrap();
+    assert_eq!(
+        editor.source(),
+        "WAIT 1\nWAIT 3\nBEGIN_STROKE ribbon MATERIAL cyan\nDOWN 10 OVER 2\nEND_STROKE\n"
+    );
+}
+
+#[test]
+fn renaming_a_point_updates_its_events_atomically() {
+    let source = "POINT origin MATERIAL cyan\nAT 1 SET POINT origin MATERIAL pink";
+    let mut editor = EditorModel::from_source(source).unwrap();
+
+    editor
+        .rename_target(TargetKind::Point, "origin", "start")
+        .unwrap();
+    assert!(editor.source().contains("POINT start MATERIAL cyan"));
+    assert!(editor.source().contains("SET POINT start MATERIAL pink"));
+
+    let duplicate = "POINT a MATERIAL cyan\nPOINT b MATERIAL cyan";
+    let mut editor = EditorModel::from_source(duplicate).unwrap();
+    assert!(editor.rename_target(TargetKind::Point, "a", "b").is_err());
+    assert_eq!(editor.source(), duplicate);
+
+    editor.move_tile_by(&[0], false).unwrap();
+    assert!(editor.source().starts_with("POINT b MATERIAL cyan"));
 }

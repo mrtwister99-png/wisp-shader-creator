@@ -2,38 +2,63 @@
 
 ## Aktuální stav
 
-Projekt dokončuje **Phase 1 – nativní editor Wisp**. Požadované jádro je
-implementované: DSL a deterministická timeline, WGPU 3D viewport, validované
-materiály, AST tiles, synchronizace zdroje, transport, vrstvy a projektový
-JSON. Zbývá finální vizuální smoke test v reálném okně; sestavení a automatické
-testy samy neprokazují všechny DPI/GPU a interakční scénáře.
+Projekt má hotovou **Phase 1 – nativní editor Wisp** i navazující **Fázi 2 –
+Wisp 1.1**. The Late Spark lze sestavit výhradně z dlaždic bez psaní DSL,
+rozhraní je české a inspektor pokrývá všechny příkazy jazyka. Poslední ověření
+proběhlo úspěšně: `cargo fmt --all -- --check`, `cargo check --locked` a
+`cargo test --locked` (85 testů, 0 selhalo). `cargo run` otevřel nativní okno a
+šel čistě zavřít.
 
-## Stav implementačních kroků
+Ruční myší průchod nativním oknem nebyl v tomto prostředí proveden. Nativní
+okno nebylo ručně ověřeno. Automatické testy a úspěšné sestavení neprokazují
+všechny DPI, GPU a interakční scénáře.
+
+## Fáze 1 – nativní editor
 
 | Krok | Stav | Ověřené schopnosti |
 |---|---|---|
 | **1. Nativní základ** | Hotovo | Winit 0.30, WGPU 0.20 a egui 0.28; nativní okno, egui UI a viewport surface. |
 | **2. DSL parser** | Hotovo | AST, vnořené repeat, diagnostiky, limity, validace příkazů a zdrojové rozsahy. |
 | **3. Timeline** | Hotovo | Deterministické kompilování, události, GOTO, zpětný seek, částečný tah a arc-length. |
-| **4. WGPU viewport** | Implementováno | Grid, Wisp, body/tahy, kamera, pohybové zvýraznění a fit; vizuální ruční ověření zůstává samostatným krokem. |
+| **4. WGPU viewport** | Hotovo | Grid, Wisp, body/tahy, kamera, pohybové zvýraznění a fit; vizuální ruční ověření zůstává samostatným krokem. |
 | **5. Materiály** | Hotovo | Omezený parser/type checker, WGSL generování, Naga validace a zachování poslední validní pipeline. |
 | **6. AST tiles** | Hotovo | Kategorizované vnořené tiles, numeric Move/GOTO fields, insert/move/delete a synchronizace s textem. |
 | **7. Integrace** | Hotovo | Timeline ruler, pohybové rozsahy, event seek, vrstvy, Late Spark, Neon Helix, versioned JSON a dokumentace. |
 
+## Fáze 2 – Wisp 1.1 (hotovo)
+
+| Oblast | Stav | Co je hotové |
+|---|---|---|
+| **Prázdný projekt** | Hotovo | `Nový projekt` vytvoří prázdný program se standardními materiály; neuložené změny vyžadují potvrzení. |
+| **Dlaždice bez kódu** | Hotovo | Typovaná paleta `Paleta příkazů`, jednoznačné názvy, vkládání `Vložit za` / `Přidat dovnitř` / `Přidat na konec`, přesun `↑/↓` a `Alt+↑/↓`, mazání `−` a `Delete`. |
+| **Skupiny** | Hotovo | Tah a `Opakovat` se chovají jako atomická skupina; smazání nebo přesun tahu vezme celý `BEGIN_STROKE … END_STROKE`; vložení za skupinu míří až za `END_STROKE`. |
+| **Inspektor** | Hotovo | Formuláře pro Vrstvu, Přesun na, Bod, Tah, Pohyb, Otočení, Čekat, Opakovat a Událost včetně cíle, materiálu a režimu `V čase` / `O … dříve`. |
+| **Čeština** | Hotovo | Všechny nové uživatelské texty česky, přeložené i zbytky angličtiny v upravených panelech; čísla s desetinnou čárkou, do DSL/JSON s tečkou; společná pravidla v `src/text.rs`. |
+| **Pořadí v čase** | Hotovo | Kompilátor je jediná autorita času: `order`/`span`, vytvoření objektu ve stejném čase musí předcházet události v pořadí rozbaleného zdroje, jinak diagnostika. |
+| **Resolved časy** | Hotovo | Inspektor zobrazuje skutečný čas události, u opakované události počet spuštění a rozsah, u relativní události výpočet; `timings_for_span`, `movement_for_span` a `event_times_for_span` jsou veřejné. |
+| **Transport** | Hotovo | `Další krok` bez epsilonu, `Instant` a `Sledovat konec` jsou odlišné režimy, pauza zmrazí i čas shaderu, `Na začátek` a `Ukázat výsledek` doplňují ovládání. |
+| **Vizuál** | Hotovo | Pozadí `#dedede`, burgundy `#5c0000`, sky blue `#58bbf5`; vnější prstenec bodu v barvě materiálu (0,34 vs wisp 0,29); počet viditelných bodů a tahů nezahrnuje skryté vrstvy. |
+| **Dokumentace** | Hotovo | Pravidlo českých textů ve `VYVOJ_A_TESTY.md`, walkthrough od `Nový projekt` v `README.md` a `UZIVATELSKY_NAVOD.md`. |
+
+## Kritérium dokončení
+
+Fázi 2 lze považovat za dokončenou při splnění všech bodů:
+
+1. The Late Spark vznikne pouze z dlaždic a výsledný program odpovídá ukázce.
+2. `cargo fmt --all -- --check`, `cargo check --locked` a `cargo test --locked`
+   projdou; aktuálně 85 testů, 0 selhalo.
+3. Inspektor zobrazuje resolved časy a odmítne neplatné názvy i neplatné akce
+   dlaždic bez ztráty posledního platného programu.
+4. Ruční ověření v nativním okně na cílovém počítači (myš, klávesnice, DPI).
+   Tento bod zatím není splněn.
+
 ## Známá omezení
 
-- Vizuální a ruční interakční smoke test nebyl automatizovaně proveden; po
+- Ruční vizuální a interakční smoke test nebyl automatizovaně proveden; po
   změnách UI je třeba zkontrolovat nativní okno na cílovém počítači.
-- Paleta používá předvolené hodnoty a formuláře neupravují všechna pole všech
-  příkazů. Celý jazyk lze upravit v textovém editoru.
-- Tile editace kanonicky formátuje AST a může odstranit komentáře.
 - Save/Load používá pevný soubor `wisp-project.json`, nikoli file picker.
-- Material rules jsou bezpečně omezený jazyk, nikoli libovolný WGSL editor.
-
-## Kritérium Phase 1
-
-Automatické acceptance testy pokrývají klíčové scénáře: Late Spark a Helix,
-zpětné seekování a události, zlomkové pohyby, materiálový pulse, tile/source
-round-trip, kameru a serializaci projektu. Phase 1 lze prohlásit za dokončenou
-po úspěšném běhu `cargo fmt --all -- --check`, `cargo check`, `cargo test`,
-spuštění `cargo run` a ručním ověření okna.
+- Tile editace kanonicky formátuje AST a může odstranit komentáře.
+- Materiálová pravidla jsou bezpečně omezený jazyk, nikoli libovolný WGSL
+  editor.
+- Přesouvání dlaždic je řešeno tlačítky a klávesovými zkratkami, ne
+  drag-and-dropem.

@@ -21,69 +21,106 @@ materiály a vrstvy vpravo a transport s časovou osou dole.
 Přepnutí ukázky načte celý program, vrátí scénický čas na začátek a zarovná
 kameru na geometrii.
 
-## Sestavení The Late Spark pomocí tiles
+## Sestavení The Late Spark bez psaní kódu
 
-Po spuštění je Late Spark již načten. Pro vyzkoušení od prázdného programu
-vyberte a smažte všechny jeho tiles, poté vkládejte příkazy z palety v tomto
-pořadí:
+1. Klikněte na **Nový projekt**. Prázdný projekt obsahuje standardní materiály
+   `cyan`, `pink` a `pulse`, čas scény 0 a zastavené přehrávání.
+2. V **Paletě příkazů** klikněte na **Vrstva**. Vpravo ve **Vlastnosti karty**
+   přepište název na `ink` a stiskněte Enter.
+3. Zvolte **Přidat na konec** a klikněte na **Přesun na**. Ve Vlastnosti karty
+   nastavte X = 0, Y = 0, Z = 8.
+4. Klikněte na **Bod**. Výchozí název je `origin` a materiál `cyan`.
+5. Klikněte na **Tah**. Výchozí název je `ribbon`, materiál `cyan`. Tah je
+   skupina, která se v seznamu zobrazuje jako jedna karta s tlačítkem
+   **+ Přidat pohyb**.
+6. Vyberte kartu **Tah**, přepněte na **Přidat dovnitř** a klikněte na **Pohyb**.
+   Ve Vlastnosti karty nastavte Směr = **Dolů**, Vzdálenost = 10, Doba (s) = 2.
+7. Vyberte kartu **Tah**, přepněte na **Vložit za** a klikněte na **Událost**.
+   Nastavte Kdy = **O … dříve**, O kolik dříve = 1,5, Cíl = **Bod**,
+   Název = `origin`, Materiál = `pink`. Znaménko mínus se zadává samo.
+8. Nechte novou událost vybranou a klikněte znovu na **Událost**. Nastavte
+   Kdy = **V čase**, Čas (s) = 1,5, Cíl = **Tah**, Název = `ribbon`,
+   Materiál = `pulse`.
+9. Klikněte na **Čekat** a ve Vlastnosti karty nastavte Doba (s) = 3.
 
-1. **Layer ink**
-2. **GOTO 0, 0, 8** — po výběru tile nastavte číselná pole X/Y/Z.
-3. **Point cyan**
-4. **Stroke ribbon ↓10 / 2 s** — vloží platnou skupinu Begin/Move/End atomicky.
-   Vyberte prostřední tile pohybu a upravte vzdálenost nebo dobu.
-5. **Offset -1.5 point**
-6. **AT 1.5 ribbon pulse**
-7. **Wait 3 s**
+Výsledkem je stejný program i časové chování jako u ukázky. Číselná pole
+přijímají desetinnou čárku i tečku (`1,5` i `1.5`); do zdrojového kódu se vždy
+ukládá tečka. Vložení celé skupiny tahu najednou zabrání nevalidnímu mezistavu
+s otevřeným tahem.
 
-Výsledkem je stejný program i časové chování jako u ukázky. Tile se vloží za
-vybranou tile; bez výběru se přidá na konec. Pole vzdálenosti a doby přijímají
-libovolná konečná čísla včetně desetinných hodnot, například `13.75` a `2.25`.
-Vložení celé skupiny tahu najednou zabrání nevalidnímu mezistavu s otevřeným
-tahem.
+Ovládání vložení:
 
-## Tiles a zdroj
+- **Vložit za** vloží kartu za vybranou kartu; u skupiny Tah až za její konec.
+- **Přidat dovnitř** vloží kartu do skupiny **Tah** nebo **Opakovat**.
+- **Přidat na konec** vloží kartu na konec programu i při vybrané kartě.
 
-Tiles vycházejí z vnořeného AST, nikoli z čísel řádků. Zobrazují kategorii
-(Move, Draw, Time, Layers), výběr tile označí odpovídající rozsah ve zdrojovém
-editoru a příkazy uvnitř `REPEAT` mají vnořené cesty.
+## Karty a zdroj
 
-- Přesouvání: přetažením na jinou tile, tlačítky **Move ↑ / Move ↓** nebo
-  klávesami **Alt+↑ / Alt+↓**.
-- Mazání: tlačítkem **Delete** nebo klávesou **Delete**.
-- Vkládání: klikněte na paletu; příkaz se vloží za vybranou tile, nebo na konec.
-- Editace: vyberte tile pohybu nebo `GOTO` a upravte její číselná pole.
-- Zdrojový editor podporuje celý DSL. Platná změna aktualizuje AST, časovou osu
-  i náhled. Neplatný návrh ponechá poslední validní projekt, AST i náhled
-  nedotčené a zobrazí diagnostiku. Použijte **Revert to last valid source**.
+Karty vycházejí z vnořeného AST, nikoli z čísel řádků. Výběr karty označí
+odpovídající rozsah ve **Zdrojovém kódu** a postavení kurzoru na platný příkaz
+vybere odpovídající kartu. Příkazy uvnitř `REPEAT` a `BEGIN_STROKE` jsou
+odsazené.
+
+- Přesouvání: tlačítky **↑ / ↓**, klávesami **Alt+↑ / Alt+↓**; tah se přesouvá
+  jako celá skupina.
+- Mazání: tlačítkem **−** nebo klávesou **Delete**; smazáním tahu zmizí celá
+  skupina.
+- Editace: vyberte kartu a upravte pole ve **Vlastnosti karty**. Inspektor
+  obsahuje formuláře pro Vrstvu, Přesun na, Bod, Tah, Pohyb, Otočení, Čekat,
+  Opakovat a Událost včetně výběru cíle a materiálu.
+- **Vrátit poslední platný kód** vrátí zdroj po neplatném ručním zásahu.
+
+Neplatný ručně psaný kód zůstane editovatelným návrhem a poslední platný náhled
+se nemění. Odmítnutá akce karty (například vložení dovnitř, když není vybraná
+skupina) nechá platný program nedotčený a vypíše české vysvětlení vedle palety.
 
 Tile mutace přepisuje zdroj kanonickým formátováním AST; komentáře ve zdroji
 proto mohou být při takové mutaci odstraněny.
 
 ## Časová osa
 
-- **Play / Pause** spustí nebo zastaví přehrávání.
-- **Step** přejde na další odlišnou hranici, například začátek pohybu nebo
-  časovou událost.
-- **Reset** nastaví čas na nulu.
-- **Instant** skočí na konec scény.
-- **Follow End** při pozastavení přesune čas na konec po platné změně programu.
-- Posuvník umožňuje ruční scrubbing a vypne Follow End.
-- Ruler zobrazuje rozsahy pohybů a značky materiálových událostí. Kliknutí na
-  značku zastaví přehrávání a nastaví čas přesně na čas dané události.
+- **Přehrát / Pozastavit** spustí nebo zastaví přehrávání; pauza zastaví i čas
+  shaderu, takže materiály neběží dál.
+- **Další krok** přejde na další odlišnou hranici, například začátek pohybu
+  nebo časovou událost, včetně velmi krátkých intervalů.
+- **Na začátek** nastaví čas scény na nulu.
+- **Ukázat výsledek** jednorázově skočí na konec scény.
+- **Sledovat konec** trvale drží čas na konci po platné změně programu.
+- Posuvník **Kreslicí čas** umožňuje ruční scrubbing a vypne **Sledovat konec**.
+- Pravítko zobrazuje rozsahy pohybů, značky materiálových událostí a playhead
+  na stejném měřítku. Kliknutí na značku zastaví přehrávání a nastaví čas
+  přesně na čas dané události, i uprostřed pohybu. Dvě události ve stejném čase
+  zůstávají obě klikatelné.
 
-Souřadnice Wispa, počty viditelných bodů/tahů, FPS a informace o aktivním
-pohybu jsou uvedeny pod časovou osou.
+Souřadnice Wispa, počet skutečně viditelných bodů a tahů (bez skrytých vrstev),
+FPS a informace o aktivním pohybu jsou uvedeny pod časovou osou. Během
+přehrávání je zvýrazněna karta právě prováděného pohybu.
+
+## Rychlé ověření (0,50 s)
+
+1. Spusťte `cargo run` a klikněte na **The Late Spark**.
+2. Na časové ose klikněte na značku **0,50 s**.
+3. Potvrďte, že se kolem bodu `origin` v Z = 8 zobrazí růžový vnější prstenec
+   v barvě materiálu `pink`.
+
+Tento krátký průchod ověří načtení ukázky, přesný seek na událost a barvu
+materiálu v nativním okně.
+
+Ve **Vlastnosti karty** se u události zobrazuje čas scény tak, jak ho spočítal
+kompilátor, u opakované události počet spuštění a rozsah časů. U pohybu je
+vidět rozsah času scény. U relativní události je vidět výpočet například
+`2,00 s − 1,50 s = čas scény 0,50 s`.
 
 ## 3D viewport a kamera
 
 - Levé tažení v viewportu: orbit.
 - Pravé tažení: posun pohledu.
 - Kolečko: zoom.
-- **Frame drawing**: vystředí a přiblíží body, tahy a rozsah pohybů.
+- **Zobrazit celou kresbu**: vystředí a přiblíží body, tahy a rozsah pohybů.
 
 Viewport vykresluje geometrii přes WGPU. Kamera je nezávislá na editaci zdroje;
-mění se pouze při ručním ovládání, Frame drawing nebo načtení projektu.
+mění se pouze při ručním ovládání, Zobrazit celou kresbu nebo načtení projektu.
+Kliknutí ani kolečko v pravém panelu kamerou nepohnou.
 
 ## Materiály a vrstvy
 
@@ -116,10 +153,14 @@ neznámá verze nebo nevalidní obsah se odmítne bez nahrazení otevřeného pr
 
 - Není k dispozici dialog pro výběr cesty; ukládá se do pevného souboru v
   pracovním adresáři.
-- Paleta nabízí užitečné výchozí příkazy, ale ne všechny parametry všech
-  příkazů lze upravit samostatným formulářem. Pro úplnou kontrolu použijte DSL.
+- Rozhraní je česky v paletě, vlastnostech karet, časové ose a chybových
+  hlášeních. Panel **Materiály** používá jazyk materiálů a zůstává technický.
+- Přejmenování bodu, tahu nebo vrstvy přepíše jednoznačné odkazy v událostech.
+  Když je nový název obsazený, přejmenování se odmítne s vysvětlením. Dlaždice
+  při vkládání samy nabízejí volný název.
 - Jazyk materiálů je záměrně omezený, není to libovolný WGSL editor.
 - Automatické testy nenahrazují ruční vizuální kontrolu v nativním okně.
+  Nativní okno nebylo v tomto prostředí ručně ověřeno.
 
 Podporovaná syntaxe a limity jsou v [referenci DSL](DSL_REFERENCE.md).
 Architekturu a přesný stav popisuje [přehled implementace](ARCHITEKTURA_A_STAV.md).

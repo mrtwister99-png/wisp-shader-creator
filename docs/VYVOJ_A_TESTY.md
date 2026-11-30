@@ -1,5 +1,15 @@
 # Vývoj a testy
 
+## Jazyk rozhraní
+
+Všechny nové uživatelské texty jsou česky. Při úpravě existující obrazovky
+přeložte i zbývající anglické uživatelské texty v této obrazovce; nenechávejte
+jeden formulář napůl česky a napůl anglicky. Nepřekládejte klíčová slova DSL
+(`DOWN`, `OFFSET`, `POINT`, `REPEAT`), identifikátory Rustu, klíče JSON, ID
+materiálů ani uživatelské názvy. Čísla v popiscích pište s desetinnou čárkou
+(`0,50 s`), ale do DSL a JSON vždy serializujte tečku. Společné pomocníky držte
+v `src/text.rs`.
+
 ## Požadavky
 
 - Rust toolchain s podporou edition 2021.
@@ -12,10 +22,15 @@
 
 ```powershell
 cargo fmt --all -- --check
-cargo check
-cargo test
+cargo check --locked
+cargo test --locked
 cargo run
 ```
+
+Aktuální stav fáze 2: všech 85 testů prochází (lib 6, main 15, dsl 6, editor
+15, editor_actions 8, material 6, renderer 1, timeline 23, viewport 5),
+`cargo fmt --all -- --check` i `cargo check --locked` jsou čisté a `cargo run`
+otevře nativní okno.
 
 První tři příkazy lze spustit bez GPU. `cargo run` otevírá nativní okno;
 automatický test úspěšného sestavení neověří pixelový výsledek ani kompletní
@@ -38,21 +53,27 @@ myší/klávesnicí ovládaný scénář.
 - `tests/editor_actions.rs`: projekty obou ukázek, JSON round-trip, nastavení
   kamery a pomocné operace.
 - Unit tests v `src/main.rs`: zachování posledního AST u neplatného timeline
-  návrhu, Unicode source-span výběr, souřadnice kliknutí, timeline ruler a
-  odmítnutí neplatného projektu/kamery.
+  návrhu, Unicode source-span výběr, souřadnice kliknutí, timeline ruler,
+  odmítnutí neplatného projektu/kamery, prázdný projekt a české formátování.
+- `tests/editor_actions.rs`: přesun příkazů bez ztráty řádků, mazání, JSON
+  round-trip kamery, kompilace obou ukázek a render-safe meze kamery.
+- `tests/timeline.rs`: navíc pořadí vytvoření/události ve stejném čase,
+  resolved časy pro zdrojový rozsah, opakované události, hranice s velmi
+  krátkými intervaly a prázdný projekt.
 
 ## Struktura
 
 ```text
 src/
   dsl.rs       AST, parser, limity a zdrojové diagnostiky
-  editor.rs    kanonický program a AST-backed tile operations
-  timeline.rs  kompilace, vyhodnocení a seek
+  editor.rs    kanonický program, skupiny a AST-backed tile operations
+  timeline.rs  kompilace, pořadí, resolved časy, vyhodnocení a seek
   material.rs  typed expression parser, WGSL a Naga validation
   renderer.rs  WGPU viewport a egui integrace
   viewport.rs  kamera a fit bounds
-  program.rs   project model a ukázky
-  main.rs      nativní UI a workflow aplikace
+  program.rs   project model, prázdný projekt a ukázky
+  text.rs      české číslo/časové formátování a parsování vstupu
+  main.rs      nativní UI, inspektor a workflow aplikace
 shaders/
   scene.wgsl   WGPU scene shader template
 tests/
@@ -77,6 +98,16 @@ zůstávají nezávislé na nativním okně. Pro změnu chování:
    celé `cargo test`.
 5. Aktualizujte uživatelskou nebo DSL dokumentaci, pokud se mění pozorované
    chování.
+
+## Checklist před commitem
+
+1. `cargo fmt --all -- --check`
+2. `cargo check --locked`
+3. `cargo test --locked`
+4. Krátký `cargo run` a ověření, že okno jde otevřít a zavřít.
+
+Ruční myší scénář (stavba Late Spark z dlaždic, seek na 0,50 s, zpětný
+scrubbing) zůstává samostatným krokem na cílovém počítači.
 
 ## Projektový JSON
 

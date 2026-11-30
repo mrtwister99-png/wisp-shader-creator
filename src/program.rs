@@ -134,6 +134,19 @@ pub fn remove_source_command(source: &str, line_index: usize) -> Result<String, 
 }
 
 impl Project {
+    /// A new, empty project: no program, the standard materials, scene time
+    /// zero, playback stopped and no layers.
+    pub fn empty() -> Self {
+        Self {
+            version: 1,
+            name: "Nový projekt".to_string(),
+            source: String::new(),
+            materials: crate::material::default_materials(),
+            layer_visibility: Vec::new(),
+            camera: CameraSettings::default(),
+        }
+    }
+
     pub fn late_spark() -> Self {
         Self {
             version: 1,

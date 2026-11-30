@@ -1,26 +1,21 @@
 use wisp_shader_creator::{
     dsl::parse,
+    program::Project,
     timeline::{compile as compile_program, compile_source as compile, evaluate},
 };
 
-const LATE_SPARK: &str = r#"
-# Move down while changing a point left behind.
-LAYER ink
-GOTO 0 0 8
-POINT origin MATERIAL cyan
+/// The real built-in project source; the tests must not duplicate it.
+fn late_spark_source() -> String {
+    Project::late_spark().source
+}
 
-BEGIN_STROKE ribbon MATERIAL cyan
-DOWN 10 OVER 2
-END_STROKE
-
-OFFSET -1.5 SET POINT origin MATERIAL pink
-AT 1.5 SET STROKE ribbon MATERIAL pulse
-WAIT 3
-"#;
+fn neon_helix_source() -> String {
+    Project::neon_helix().source
+}
 
 #[test]
 fn late_spark_acceptance_states() {
-    let timeline = compile(LATE_SPARK).unwrap();
+    let timeline = compile(&late_spark_source()).unwrap();
     assert_eq!(timeline.scene_end(), 5.0);
 
     let state = evaluate(&timeline, 0.0);
@@ -44,33 +39,45 @@ fn late_spark_acceptance_states() {
 }
 
 #[test]
-fn same_time_creation_precedes_assignment() {
+fn same_time_layer_event_only_affects_objects_created_before_it() {
     let timeline = compile(
-        r#"AT 0 SET POINT origin MATERIAL pink
-POINT origin MATERIAL cyan
+        r#"LAYER ink
+POINT a MATERIAL cyan
+AT 0 SET LAYER ink MATERIAL pink
+POINT b MATERIAL cyan
 "#,
     )
     .unwrap();
     let state = evaluate(&timeline, 0.0);
-    assert_eq!(state.point_material("origin"), "pink");
+    assert_eq!(state.point_material("a"), "pink");
+    assert_eq!(state.point_material("b"), "cyan");
+}
+
+#[test]
+fn event_before_target_creation_at_the_same_time_is_diagnostic() {
+    let errors = compile(
+        r#"AT 0 SET POINT p MATERIAL pink
+POINT p MATERIAL cyan
+"#,
+    )
+    .unwrap_err();
+    assert!(
+        errors.contains("created at the same time but after the event"),
+        "unexpected diagnostic: {errors}"
+    );
+
+    let timeline = compile(
+        r#"POINT p MATERIAL cyan
+AT 0 SET POINT p MATERIAL pink
+"#,
+    )
+    .unwrap();
+    assert_eq!(evaluate(&timeline, 0.0).point_material("p"), "pink");
 }
 
 #[test]
 fn helix_repeat_expands_without_changing_final_state() {
-    let timeline = compile(
-        r#"LAYER helix
-GOTO 0 0 0
-PITCH 12
-BEGIN_STROKE coil MATERIAL pulse
-REPEAT 72 {
-FORWARD 0.5 OVER 0.05
-YAW 15
-}
-END_STROKE
-WAIT 2
-"#,
-    )
-    .unwrap();
+    let timeline = compile(&neon_helix_source()).unwrap();
 
     assert!((timeline.scene_end() - 5.6).abs() < 0.001);
     let at_end = evaluate(&timeline, timeline.scene_end());
@@ -99,7 +106,7 @@ END_STROKE
 
 #[test]
 fn late_spark_matches_all_acceptance_times() {
-    let timeline = compile(LATE_SPARK).unwrap();
+    let timeline = compile(&late_spark_source()).unwrap();
     let expected = [
         (0.0, 8.0, "cyan"),
         (0.25, 6.75, "cyan"),
@@ -160,8 +167,8 @@ OFFSET -1.5 SET POINT origin MATERIAL pink
 
     let at_birth = compile(
         r#"DOWN 1 OVER 1
-AT 1 SET POINT born MATERIAL pink
 POINT born MATERIAL cyan
+AT 1 SET POINT born MATERIAL pink
 "#,
     )
     .unwrap();
@@ -170,7 +177,7 @@ POINT born MATERIAL cyan
 
 #[test]
 fn backward_seek_restores_geometry_and_materials() {
-    let timeline = compile(LATE_SPARK).unwrap();
+    let timeline = compile(&late_spark_source()).unwrap();
     let later = evaluate(&timeline, 3.0);
     assert_eq!(later.point_material("origin"), "pink");
     assert_eq!(later.stroke_material("ribbon"), "pulse");
@@ -271,7 +278,7 @@ OFFSET -1.5 SET POINT origin MATERIAL pink
 
 #[test]
 fn play_and_instant_reach_identical_final_state() {
-    let timeline = compile(LATE_SPARK).unwrap();
+    let timeline = compile(&late_spark_source()).unwrap();
     let mut playback_time = 0.0;
     while playback_time < timeline.scene_end() {
         playback_time = (playback_time + 1.0 / 60.0).min(timeline.scene_end());
@@ -321,5 +328,100 @@ fn timeline_compiles_the_canonical_parsed_program() {
     assert_eq!(
         evaluate(&timeline, 1.0).wisp,
         glam::Vec3::new(0.0, 0.0, -2.0)
+    );
+}
+
+#[test]
+fn built_in_projects_compile_from_their_actual_sources() {
+    let late_spark = compile(&late_spark_source()).unwrap();
+    let neon_helix = compile(&neon_helix_source()).unwrap();
+
+    assert_eq!(late_spark.scene_end(), 5.0);
+    assert_eq!(late_spark.events().len(), 2);
+    assert_eq!(late_spark.events()[0].time, 0.5);
+    assert_eq!(late_spark.events()[1].time, 1.5);
+    assert!((neon_helix.scene_end() - 5.6).abs() < 0.001);
+}
+
+#[test]
+fn empty_project_program_is_valid_and_empty() {
+    let project = Project::empty();
+    assert_eq!(project.version, 1);
+    assert!(project.source.is_empty());
+    assert!(project.layer_visibility.is_empty());
+    assert_eq!(project.materials.len(), 3);
+
+    let timeline = compile(&project.source).unwrap();
+    assert_eq!(timeline.scene_end(), 0.0);
+    assert!(timeline.points().is_empty());
+    assert!(timeline.strokes().is_empty());
+}
+
+#[test]
+fn resolved_event_times_are_exposed_per_source_span() {
+    let timeline = compile(&late_spark_source()).unwrap();
+    let offset_span = parse(&late_spark_source())
+        .unwrap()
+        .statements
+        .into_iter()
+        .find(|statement| {
+            matches!(
+                statement.command,
+                wisp_shader_creator::dsl::Command::Event {
+                    timing: wisp_shader_creator::dsl::EventTiming::Offset,
+                    ..
+                }
+            )
+        })
+        .map(|statement| statement.span)
+        .unwrap();
+
+    let times = timeline.event_times_for_span(offset_span);
+    assert_eq!(times, vec![0.5]);
+    let timing = timeline.timings_for_span(offset_span)[0];
+    assert_eq!(timing.cursor_before, 2.0);
+    assert_eq!(timing.event_time, Some(0.5));
+}
+
+#[test]
+fn repeated_event_reports_every_execution_time() {
+    let timeline = compile(
+        r#"POINT p MATERIAL cyan
+REPEAT 3 {
+DOWN 1 OVER 1
+OFFSET 0 SET POINT p MATERIAL pink
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(timeline.events().len(), 3);
+    assert_eq!(timeline.events()[0].time, 1.0);
+    assert_eq!(timeline.events()[2].time, 3.0);
+    let span = timeline.events()[0].span;
+    assert_eq!(timeline.event_times_for_span(span).len(), 3);
+}
+
+#[test]
+fn movement_edits_move_relative_events_and_keep_absolute_events() {
+    let short = compile(&late_spark_source()).unwrap();
+    assert_eq!(short.events()[0].time, 0.5);
+    assert_eq!(short.events()[1].time, 1.5);
+
+    let longer = compile(&late_spark_source().replace("DOWN 10 OVER 2", "DOWN 10 OVER 3")).unwrap();
+    assert_eq!(longer.events()[0].time, 1.5);
+    assert_eq!(longer.events()[1].time, 1.5);
+}
+
+#[test]
+fn boundaries_keep_very_short_intervals() {
+    let timeline = compile("WAIT 0.00005\nWAIT 1").unwrap();
+
+    assert!(
+        timeline
+            .boundaries()
+            .iter()
+            .any(|boundary| (*boundary - 0.00005).abs() < 1e-9),
+        "short boundary was dropped: {:?}",
+        timeline.boundaries()
     );
 }
