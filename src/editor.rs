@@ -170,6 +170,17 @@ impl EditorModel {
                 *path.last_mut().unwrap() += 1;
                 path
             }
+            Command::Flight { .. } => {
+                // A flight is one group: new steps go to the end of its body,
+                // after the commands the author already recorded.
+                let Command::Flight { body, .. } = &mut statements[index].command else {
+                    unreachable!("flight command changed while inserting")
+                };
+                body.extend(inserted);
+                let mut path = path.to_vec();
+                path.push(body.len().saturating_sub(1));
+                path
+            }
             Command::Move { .. } | Command::Yaw { .. } | Command::Pitch { .. } => {
                 let open = statements[..index].iter().rposition(|statement| {
                     matches!(statement.command, Command::BeginStroke { .. })
@@ -360,6 +371,53 @@ impl EditorModel {
         names
     }
 
+    /// Names of every flight block, in source order.
+    pub fn flight_names(&self) -> Vec<String> {
+        fn collect(statements: &[Statement], names: &mut Vec<String>) {
+            for statement in statements {
+                match &statement.command {
+                    Command::Flight { name, body, .. } => {
+                        names.push(name.clone());
+                        collect(body, names);
+                    }
+                    Command::Repeat { body, .. } => collect(body, names),
+                    Command::Effect { body, .. } => collect(body, names),
+                    _ => {}
+                }
+            }
+        }
+        let mut names = Vec::new();
+        collect(&self.program.statements, &mut names);
+        names
+    }
+
+    /// A flight name that does not collide with an existing flight.
+    pub fn unique_flight_name(&self, base: &str) -> String {
+        let existing = self.flight_names();
+        if !existing.iter().any(|name| name == base) {
+            return base.to_string();
+        }
+        for suffix in 2..1000 {
+            let candidate = format!("{base}{suffix}");
+            if !existing.iter().any(|name| name == &candidate) {
+                return candidate;
+            }
+        }
+        format!("{base}_{}", existing.len() + 1)
+    }
+
+    /// Names of every effect definition, in source order.
+    pub fn effect_names(&self) -> Vec<String> {
+        self.program
+            .statements
+            .iter()
+            .filter_map(|statement| match &statement.command {
+                Command::Effect { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A default name that does not collide with an existing object.
     pub fn unique_name(&self, kind: TargetKind, base: &str) -> String {
         let existing = self.target_names(kind);
@@ -432,6 +490,24 @@ fn format_statements(statements: &[Statement], depth: usize) -> String {
                 output.push_str(&format_statements(body, depth + 1));
                 output.push_str(&format!("{indent}}}\n"));
             }
+            Command::Flight {
+                name,
+                start,
+                layer,
+                body,
+            } => {
+                output.push_str(&format!(
+                    "{indent}FLIGHT {name} AT {} LAYER {layer} {{\n",
+                    number(*start)
+                ));
+                output.push_str(&format_statements(body, depth + 1));
+                output.push_str(&format!("{indent}}}\n"));
+            }
+            Command::Effect { name, body } => {
+                output.push_str(&format!("{indent}EFFECT {name} {{\n"));
+                output.push_str(&format_statements(body, depth + 1));
+                output.push_str(&format!("{indent}}}\n"));
+            }
             command => output.push_str(&format!("{indent}{}\n", format_command(command))),
         }
     }
@@ -468,7 +544,40 @@ fn format_command(command: &Command) -> String {
         Command::Yaw { degrees } => format!("YAW {}", number(*degrees)),
         Command::Pitch { degrees } => format!("PITCH {}", number(*degrees)),
         Command::Wait { seconds } => format!("WAIT {}", number(*seconds)),
-        Command::Repeat { .. } => unreachable!("repeat formatting is handled recursively"),
+        Command::Repeat { .. } | Command::Flight { .. } | Command::Effect { .. } => {
+            unreachable!("block formatting is handled recursively")
+        }
+        Command::Place {
+            effect,
+            start,
+            position,
+            rotation,
+        } => format!(
+            "PLACE {effect} AT {} POS {} {} {} ROTATE {}",
+            number(*start),
+            number(position[0]),
+            number(position[1]),
+            number(position[2]),
+            number(*rotation)
+        ),
+        Command::Pose {
+            x,
+            y,
+            z,
+            heading,
+            right,
+        } => format!(
+            "POSE {} {} {} HEADING {} {} {} RIGHT {} {} {}",
+            number(*x),
+            number(*y),
+            number(*z),
+            number(heading[0]),
+            number(heading[1]),
+            number(heading[2]),
+            number(right[0]),
+            number(right[1]),
+            number(right[2])
+        ),
         Command::Event {
             timing,
             seconds,
@@ -524,7 +633,10 @@ fn collect_target_names(statements: &[Statement], kind: TargetKind, names: &mut 
                 names.push(name.clone())
             }
             Command::Layer { name } if kind == TargetKind::Layer => names.push(name.clone()),
-            Command::Repeat { body, .. } => collect_target_names(body, kind, names),
+            Command::Repeat { body, .. } | Command::Flight { body, .. } => {
+                collect_target_names(body, kind, names)
+            }
+            Command::Effect { body, .. } => collect_target_names(body, kind, names),
             _ => {}
         }
     }
@@ -561,7 +673,10 @@ fn rename_in_statements(statements: &mut [Statement], kind: TargetKind, old: &st
                     event_name.push_str(new);
                 }
             }
-            Command::Repeat { body, .. } => rename_in_statements(body, kind, old, new),
+            Command::Repeat { body, .. } | Command::Flight { body, .. } => {
+                rename_in_statements(body, kind, old, new)
+            }
+            Command::Effect { body, .. } => rename_in_statements(body, kind, old, new),
             _ => {}
         }
     }
@@ -576,8 +691,14 @@ fn flatten_tiles(statements: &[Statement], prefix: &mut Vec<usize>, output: &mut
             category: category(&statement.command),
             command: statement.command.clone(),
         });
-        if let Command::Repeat { body, .. } = &statement.command {
-            flatten_tiles(body, prefix, output);
+        match &statement.command {
+            Command::Repeat { body, .. } | Command::Flight { body, .. } => {
+                flatten_tiles(body, prefix, output);
+            }
+            Command::Effect { body, .. } => {
+                flatten_tiles(body, prefix, output);
+            }
+            _ => {}
         }
         prefix.pop();
     }
@@ -594,7 +715,11 @@ fn category(command: &Command) -> TileCategory {
         | Command::Move { .. }
         | Command::Yaw { .. }
         | Command::Pitch { .. }
-        | Command::Repeat { .. } => TileCategory::Move,
+        | Command::Repeat { .. }
+        | Command::Flight { .. }
+        | Command::Effect { .. }
+        | Command::Place { .. }
+        | Command::Pose { .. } => TileCategory::Move,
     }
 }
 
@@ -608,7 +733,10 @@ fn statement_at_mut<'a>(
         return Some(statement);
     }
     match &mut statement.command {
-        Command::Repeat { body, .. } => statement_at_mut(body, parent),
+        Command::Repeat { body, .. } | Command::Flight { body, .. } => {
+            statement_at_mut(body, parent)
+        }
+        Command::Effect { body, .. } => statement_at_mut(body, parent),
         _ => None,
     }
 }
@@ -623,7 +751,14 @@ fn statement_list_mut<'a>(
     let (&index, rest) = parent.split_first()?;
     let statement = statements.get_mut(index)?;
     match &mut statement.command {
-        Command::Repeat { body, .. } => {
+        Command::Repeat { body, .. } | Command::Flight { body, .. } => {
+            if rest.is_empty() {
+                Some(body)
+            } else {
+                statement_list_mut(body, rest)
+            }
+        }
+        Command::Effect { body, .. } => {
             if rest.is_empty() {
                 Some(body)
             } else {

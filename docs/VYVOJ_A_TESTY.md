@@ -27,10 +27,11 @@ cargo test --locked
 cargo run
 ```
 
-Aktuální stav: všech 103 testů prochází (lib 10, main 24, authoring 5, dsl 6, editor
-15, editor_actions 8, material 6, renderer 1, timeline 23, viewport 5),
-`cargo fmt --all -- --check` i `cargo check --locked` jsou čisté a `cargo run`
-otevře nativní okno.
+Aktuální stav: všech 178 testů prochází (lib 21, main 59, authoring 9, dsl 6,
+editor 18, editor_actions 8, effect 10, material 11, renderer 1, timeline 29,
+viewport 6), `cargo fmt --all -- --check` i `cargo check --locked` jsou čisté.
+Nativní okno se v tomto prostředí otevřelo bez chyby v logu, ale ruční průchod
+myší a klávesnicí ověřený není.
 
 První tři příkazy lze spustit bez GPU. `cargo run` otevírá nativní okno;
 automatický test úspěšného sestavení neověří pixelový výsledek ani kompletní
@@ -40,8 +41,33 @@ myší/klávesnicí ovládaný scénář.
 
 - `tests/dsl.rs`: příkazy, vnořené repeat, desetinné hodnoty, limity a
   diagnostiky parseru.
-- `tests/timeline.rs`: Late Spark, Helix, GOTO, event timing, stejný čas,
-  zpětný seek, vrstvy, zlomkové pohyby, částečná cesta a arc-length.
+- `src/dsl.rs`: navíc kontrola syntaxe `EFFECT`/`PLACE`, že v efektu jsou jen
+  průlety, že `PLACE` odkazuje na existující definici a že se efekty nevnořují.
+- `tests/timeline.rs`: Late Spark (včetně kompilace dodaného zdroje s
+  `OFFSET -1.5`), Helix, GOTO, event timing, stejný čas, zpětný seek, vrstvy,
+  zlomkové pohyby, částečná cesta, arc-length a průlety: vlastní kurzor,
+  nezávislé pózy, relativní `REPEAT`/`OFFSET`, sdílený konec scény a
+  diagnostiky os, vnoření, duplicit a záporného startu.
+- `tests/effect.rs`: vytvoření efektu z výběru, shoda první umístění vs.
+  původní scéna (včetně toho, že se nic nevykreslí dvakrát), vzájemné zpoždění
+  průletů v druhé kopii, vlastní objekty a `age` v každé kopii, izolace
+  materiálové události, odmítnutí skrytých závislostí s českou hláškou,
+  round-trip uložení/načtení, beze změny u staršího projektu a shoda dodané
+  ukázky s výstupem `effect.rs`.
+- `src/main.rs` (testy aplikace): posloupnost stisk → pohyb přes pravý okraj →
+  puštění (růst rozsahu, náhled pod kurzorem, nezměněný playhead, Zpět vrátí
+  začátek i konec scény), Esc během tažení, shoda pole a tažení, vytvoření
+  efektu jako jeden krok historie bez viditelné změny, vložení a posun umístění
+  jako samostatné kroky a uložení/otevření projektu s efekty.
+- `src/history.rs`: společná historie potvrzených editací, ořez redo větve,
+  slučování psaní do jednoho kroku a limit počtu kroků.
+- `src/persist.rs`: zápis přes dočasný soubor, zachování poslední funkční kopie
+  při chybě, zrušený dialog, volba cesty pro neuložený projekt a název souboru.
+- `tests/material.rs`: jazyková pravidla názvů materiálů, jedinečné názvy,
+  startovní pravidlo a příklad `chladnouci_jiskra` odvozený od `age`.
+- `tests/authoring.rs`: plynulý let, vzorkování po 0,1 s, plná svislá smyčka,
+  průběžný náhled rovného letu a regresní test „rovně → zatáčka → rovně“,
+  včetně stejného časovaného vstupu s jiným rozložením snímků.
 - `tests/editor.rs`: AST tiles, vnořené cesty, source spans, invalid draft,
   přesun/mazání, vlastní zlomková pole a sestavení Late Spark tile operacemi.
 - `tests/material.rs`: jazyk výrazů, odmítnutí nepodporované syntaxe, validní
@@ -74,6 +100,8 @@ src/
   authoring.rs klávesy, letová gesta, vzory a materiálové události
   dsl.rs       AST, parser, limity a zdrojové diagnostiky
   editor.rs    kanonický program, skupiny a AST-backed tile operations
+  history.rs   společná historie potvrzených editací dokumentu
+  persist.rs   souborové operace bez UI, dočasný soubor a volba cesty
   timeline.rs  kompilace, pořadí, resolved časy, vyhodnocení a seek
   material.rs  typed expression parser, WGSL a Naga validation
   renderer.rs  WGPU viewport a egui integrace
@@ -113,6 +141,10 @@ zůstávají nezávislé na nativním okně. Pro změnu chování:
 2. `cargo check --locked`
 3. `cargo test --locked`
 4. Krátký `cargo run` a ověření, že okno jde otevřít a zavřít.
+
+Souborové operace a historie se testují bez nativního dialogu: `src/persist.rs`
+dostává cestu nebo uzavření, které cestu vrátí, a `src/history.rs` pracuje se
+snímky dokumentu. Testy proto používají dočasné adresáře a nepotřebují GPU.
 
 Ruční scénář (stavba Late Spark z dlaždic, seek na 0,50 s, zpětný scrubbing,
 let v první osobě skutečnou myší a klávesnicí) zůstává samostatným krokem na

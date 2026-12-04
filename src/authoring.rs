@@ -8,6 +8,13 @@
 //! slices, so a replayed path may differ from the live pose by at most
 //! `FLIGHT_SPEED * SAMPLE_SECONDS` (0.1 scene units) between samples. The
 //! endpoint, total duration and final heading are exact.
+//!
+//! A steering input never moves an earlier part of the flight: the rotation is
+//! attributed to the first sample boundary at or after the frame in which it
+//! arrived, and every window before that is written with the heading that was
+//! actually flown. Window boundaries are absolute multiples of
+//! [`SAMPLE_SECONDS`], so the emitted program does not depend on how the input
+//! frames were split.
 
 use crate::dsl::{Command, Direction, EventTiming, SourceSpan, Statement, TargetKind, MAX_REPEAT};
 use crate::editor::{EditorError, EditorModel};
@@ -139,6 +146,21 @@ pub fn material_event(
     }
 }
 
+/// Wraps commands into statements for a block body. The source spans are
+/// placeholders: the editor rewrites the whole source from the parsed program.
+pub fn statements(commands: Vec<Command>) -> Vec<Statement> {
+    let span = SourceSpan {
+        start: 0,
+        end: 0,
+        line: 1,
+        column: 1,
+    };
+    commands
+        .into_iter()
+        .map(|command| Statement { command, span })
+        .collect()
+}
+
 /// One editable `REPEAT` block. The count is the total number of executions.
 pub fn repeat_block(count: usize, body: Vec<Command>) -> Result<Command, String> {
     if body.is_empty() {
@@ -162,15 +184,22 @@ pub fn repeat_block(count: usize, body: Vec<Command>) -> Result<Command, String>
 
 /// A live flight gesture. Translation is optional so right-mouse steering
 /// without W can turn in place.
+///
+/// The emitted program is a sequence of whole sample windows. A window is only
+/// written once it is fully in the past, so a rotation that arrives later can
+/// never be written into an earlier part of the flight.
 #[derive(Clone, Debug)]
 pub struct Gesture {
     start: Pose,
     pose: Pose,
     direction: Option<Direction>,
     elapsed: f32,
+    /// End of the last written segment, in scene seconds.
     emitted_time: f32,
     pending_yaw: f32,
     pending_pitch: f32,
+    /// Sample boundary at which the pending rotation is written.
+    pending_rotation_time: f32,
     steered: bool,
     emitted: Vec<Command>,
 }
@@ -185,6 +214,7 @@ impl Gesture {
             emitted_time: 0.0,
             pending_yaw: 0.0,
             pending_pitch: 0.0,
+            pending_rotation_time: 0.0,
             steered: false,
             emitted: Vec::new(),
         }
@@ -210,8 +240,50 @@ impl Gesture {
         self.steered
     }
 
+    /// Sample boundary at or after `time`. Exact multiples stay on the grid, so
+    /// frame splitting never shifts a window.
+    fn boundary_at_or_after(time: f32) -> f32 {
+        if !time.is_finite() || time <= 0.0 {
+            return 0.0;
+        }
+        ((time / SAMPLE_SECONDS) - 1e-4).ceil() * SAMPLE_SECONDS
+    }
+
+    /// Starts translating with `direction` from the current pose. Windows that
+    /// were flown without a direction are written before the change, so their
+    /// time never turns into distance.
     pub fn set_direction(&mut self, direction: Direction) {
+        if self.direction.is_some() {
+            return;
+        }
+        self.flush();
+        // Close the partially flown window with the heading that was actually
+        // used, so waiting and steering before W never turn into distance.
+        if self.elapsed - self.emitted_time > 1e-5 {
+            self.emit_until(self.elapsed);
+        }
         self.direction = Some(direction);
+    }
+
+    /// Rotates the live pose and schedules the rotation for the next sample
+    /// boundary. `yaw` turns about world Z, `pitch` raises the nose.
+    pub fn turn(&mut self, yaw: f32, pitch: f32) {
+        self.schedule_rotation(self.elapsed, yaw, pitch);
+    }
+
+    /// Applies a rotation to the live pose and writes it at the first sample
+    /// boundary at or after `at_time`.
+    fn schedule_rotation(&mut self, at_time: f32, yaw: f32, pitch: f32) {
+        if !yaw.is_finite() || !pitch.is_finite() || (yaw == 0.0 && pitch == 0.0) {
+            return;
+        }
+        if self.pending_yaw == 0.0 && self.pending_pitch == 0.0 {
+            self.pending_rotation_time = Self::boundary_at_or_after(at_time);
+        }
+        self.steered = true;
+        self.pending_yaw += yaw;
+        self.pending_pitch += pitch;
+        self.pose = self.pose.yawed(yaw).pitched(pitch);
     }
 
     /// Advances by a monotonic time delta. `mouse` is the relative steer delta
@@ -220,67 +292,49 @@ impl Gesture {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        let yaw = -mouse.x * MOUSE_DEGREES_PER_PIXEL;
-        let pitch = mouse.y * MOUSE_DEGREES_PER_PIXEL;
-        if yaw != 0.0 || pitch != 0.0 {
-            self.steered = true;
-        }
-        self.pending_yaw += yaw;
-        self.pending_pitch += pitch;
-        self.pose = self.pose.yawed(yaw).pitched(pitch);
+        // The frame's steering is applied at the start of its samples: the frame
+        // in which the input arrived is the earliest one it can belong to, and
+        // the frames before it keep the heading that was actually flown.
+        self.schedule_rotation(
+            self.elapsed,
+            -mouse.x * MOUSE_DEGREES_PER_PIXEL,
+            mouse.y * MOUSE_DEGREES_PER_PIXEL,
+        );
         if let Some(direction) = self.direction {
             self.pose = self.pose.moved(direction, FLIGHT_SPEED * dt);
         }
         self.elapsed += dt;
-        while self.steered && self.elapsed - self.emitted_time >= SAMPLE_SECONDS - 1e-5 {
-            self.emit(SAMPLE_SECONDS);
-        }
+        self.flush();
     }
 
-    fn emit(&mut self, duration: f32) {
-        let yaw = std::mem::take(&mut self.pending_yaw);
-        let pitch = std::mem::take(&mut self.pending_pitch);
-        if yaw.abs() > 1e-5 {
-            self.emitted.push(Command::Yaw { degrees: yaw });
-        }
-        if pitch.abs() > 1e-5 {
-            self.emitted.push(Command::Pitch { degrees: pitch });
-        }
-        if let Some(direction) = self.direction {
-            self.emitted.push(Command::Move {
-                direction,
-                distance: FLIGHT_SPEED * duration,
-                duration,
-            });
-        }
-        self.emitted_time += duration;
-    }
-
-    /// Commands emitted so far, for a live trail preview. They are not yet in
-    /// the document.
-    pub fn take_emitted(&mut self) -> Vec<Command> {
-        std::mem::take(&mut self.emitted)
-    }
-
-    /// Finishes the gesture. A straight press-and-hold collapses to one
-    /// movement command, so a two second hold is `FORWARD 2 OVER 2`.
-    pub fn finish(mut self) -> Vec<Command> {
-        if !self.steered {
-            if let Some(direction) = self.direction {
-                if self.elapsed > 1e-5 {
-                    self.emitted.push(Command::Move {
-                        direction,
-                        distance: FLIGHT_SPEED * self.elapsed,
-                        duration: self.elapsed,
-                    });
-                }
+    /// Writes every sample window that is fully in the past.
+    fn flush(&mut self) {
+        loop {
+            let boundary = self.next_boundary();
+            if boundary > self.elapsed + 1e-5 {
+                break;
             }
-            return self.emitted;
+            self.emit_until(boundary);
         }
-        let remaining = self.elapsed - self.emitted_time;
-        if remaining > 1e-5 {
-            self.emit(remaining);
-        } else {
+    }
+
+    /// Next sample boundary strictly after the last written segment.
+    fn next_boundary(&self) -> f32 {
+        let index = (self.emitted_time / SAMPLE_SECONDS + 1e-4).floor() + 1.0;
+        index * SAMPLE_SECONDS
+    }
+
+    /// Writes one segment `[emitted_time, end)`. A rotation is written at the
+    /// start of the segment only once its time has been reached, so it can
+    /// never be placed before the flight that already happened.
+    fn emit_until(&mut self, end: f32) {
+        let start = self.emitted_time;
+        if end <= start + 1e-6 {
+            return;
+        }
+        if self.pending_rotation_time <= start + 1e-5
+            && (self.pending_yaw != 0.0 || self.pending_pitch != 0.0)
+        {
             let yaw = std::mem::take(&mut self.pending_yaw);
             let pitch = std::mem::take(&mut self.pending_pitch);
             if yaw.abs() > 1e-5 {
@@ -289,6 +343,81 @@ impl Gesture {
             if pitch.abs() > 1e-5 {
                 self.emitted.push(Command::Pitch { degrees: pitch });
             }
+        }
+        if let Some(direction) = self.direction {
+            let duration = end - start;
+            self.emitted.push(Command::Move {
+                direction,
+                distance: FLIGHT_SPEED * duration,
+                duration,
+            });
+        }
+        self.emitted_time = end;
+    }
+
+    /// The whole gesture so far, including the open window, for a live preview.
+    /// Nothing is added to the document.
+    pub fn snapshot(&self) -> Vec<Command> {
+        let mut commands = self.emitted.clone();
+        if self.pending_yaw.abs() > 1e-5 {
+            commands.push(Command::Yaw {
+                degrees: self.pending_yaw,
+            });
+        }
+        if self.pending_pitch.abs() > 1e-5 {
+            commands.push(Command::Pitch {
+                degrees: self.pending_pitch,
+            });
+        }
+        let partial = self.elapsed - self.emitted_time;
+        if let Some(direction) = self.direction {
+            if partial > 1e-5 {
+                commands.push(Command::Move {
+                    direction,
+                    distance: FLIGHT_SPEED * partial,
+                    duration: partial,
+                });
+            }
+        }
+        commands
+    }
+
+    /// Finishes the gesture. A straight press-and-hold collapses to one
+    /// movement command, so a two second hold is `FORWARD 2 OVER 2`.
+    pub fn finish(mut self) -> Vec<Command> {
+        if !self.steered {
+            // The sampled windows of a straight hold collapse to one movement,
+            // so a two second press is `FORWARD 2 OVER 2`, not twenty slices.
+            let mut commands = Vec::new();
+            if let Some(direction) = self.direction {
+                if self.elapsed > 1e-5 {
+                    commands.push(Command::Move {
+                        direction,
+                        distance: FLIGHT_SPEED * self.elapsed,
+                        duration: self.elapsed,
+                    });
+                }
+            }
+            return commands;
+        }
+        self.flush();
+        let remaining = self.elapsed - self.emitted_time;
+        if let Some(direction) = self.direction {
+            if remaining > 1e-5 {
+                self.emitted.push(Command::Move {
+                    direction,
+                    distance: FLIGHT_SPEED * remaining,
+                    duration: remaining,
+                });
+            }
+        }
+        if self.pending_yaw.abs() > 1e-5 {
+            let yaw = std::mem::take(&mut self.pending_yaw);
+            self.emitted.push(Command::Yaw { degrees: yaw });
+        }
+        if self.pending_pitch.abs() > 1e-5 {
+            let pitch = std::mem::take(&mut self.pending_pitch);
+            self.emitted.push(Command::Pitch { degrees: pitch });
         }
         self.emitted
     }

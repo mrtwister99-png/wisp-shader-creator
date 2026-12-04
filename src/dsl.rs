@@ -104,6 +104,37 @@ pub enum Command {
         name: String,
         material: String,
     },
+    /// Start pose of a `FLIGHT`. Only valid as the first statement of one.
+    Pose {
+        x: f32,
+        y: f32,
+        z: f32,
+        heading: [f32; 3],
+        right: [f32; 3],
+    },
+    /// A named flight that starts at its own global time and keeps its own
+    /// drawing cursor, pose and layer. It never touches the main program.
+    Flight {
+        name: String,
+        start: f32,
+        layer: String,
+        body: Vec<Statement>,
+    },
+    /// A reusable group of flights. Time zero is the start of the earliest
+    /// flight in it and every pose is relative to the effect origin, so the
+    /// same definition can be placed anywhere and at any time.
+    Effect {
+        name: String,
+        body: Vec<Statement>,
+    },
+    /// One placement of an effect: the world position of its origin, a start
+    /// time and a rotation around world Z.
+    Place {
+        effect: String,
+        start: f32,
+        position: [f32; 3],
+        rotation: f32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -175,11 +206,20 @@ struct Parser {
     index: usize,
 }
 
+/// Where a block sits, so the parser can reject a nested flight early.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BlockContext {
+    Top,
+    Flight,
+    Effect,
+}
+
 impl Parser {
     fn parse_block(
         &mut self,
-        repeat_header: Option<Token>,
+        header: Option<Token>,
         depth: usize,
+        context: BlockContext,
     ) -> Result<Vec<Statement>, Diagnostic> {
         let mut statements = Vec::new();
         while self.index < self.lines.len() {
@@ -189,7 +229,7 @@ impl Parser {
                 continue;
             }
             if tokens[0].text == "}" {
-                if repeat_header.is_none() {
+                if header.is_none() {
                     return Err(diagnostic(&tokens[0], "Unexpected closing `}`"));
                 }
                 if tokens.len() != 1 {
@@ -226,7 +266,7 @@ impl Parser {
                         format!("REPEAT count must be 1..={MAX_REPEAT}"),
                     ));
                 }
-                let body = self.parse_block(Some(repeat_token.clone()), depth + 1)?;
+                let body = self.parse_block(Some(repeat_token.clone()), depth + 1, context)?;
                 statements.push(Statement {
                     command: Command::Repeat { count, body },
                     span: repeat_token.span,
@@ -234,11 +274,157 @@ impl Parser {
                 continue;
             }
 
+            if tokens[0].text == "EFFECT" {
+                if context != BlockContext::Top || depth > 0 {
+                    return Err(diagnostic(
+                        &tokens[0],
+                        "EFFECT must be a top-level block, not inside another block",
+                    ));
+                }
+                let effect_token = tokens[0].clone();
+                if tokens.len() != 3 || tokens[2].text != "{" {
+                    return Err(diagnostic(
+                        &effect_token,
+                        "EFFECT syntax is `EFFECT name {`",
+                    ));
+                }
+                let name = tokens[1].text.clone();
+                let body =
+                    self.parse_block(Some(effect_token.clone()), depth + 1, BlockContext::Effect)?;
+                if body.is_empty() {
+                    return Err(diagnostic(
+                        &effect_token,
+                        "EFFECT must contain at least one FLIGHT block",
+                    ));
+                }
+                if let Some(statement) = body
+                    .iter()
+                    .find(|statement| !matches!(statement.command, Command::Flight { .. }))
+                {
+                    return Err(Diagnostic {
+                        message: "EFFECT may contain only FLIGHT blocks".to_string(),
+                        span: statement.span,
+                    });
+                }
+                statements.push(Statement {
+                    command: Command::Effect { name, body },
+                    span: effect_token.span,
+                });
+                continue;
+            }
+
+            if tokens[0].text == "PLACE" {
+                if context != BlockContext::Top || depth > 0 {
+                    return Err(diagnostic(
+                        &tokens[0],
+                        "PLACE is a top-level line, not inside another block",
+                    ));
+                }
+                let place_token = tokens[0].clone();
+                if tokens.len() != 10
+                    || tokens[2].text != "AT"
+                    || tokens[4].text != "POS"
+                    || tokens[8].text != "ROTATE"
+                {
+                    return Err(diagnostic(
+                        &place_token,
+                        "PLACE syntax is `PLACE effect AT seconds POS x y z ROTATE degrees`",
+                    ));
+                }
+                let start = parse_number(&tokens[3], "PLACE start time")?;
+                if start < 0.0 {
+                    return Err(diagnostic(
+                        &tokens[3],
+                        "PLACE start time cannot be negative",
+                    ));
+                }
+                statements.push(Statement {
+                    command: Command::Place {
+                        effect: tokens[1].text.clone(),
+                        start,
+                        position: [
+                            parse_number(&tokens[5], "PLACE x")?,
+                            parse_number(&tokens[6], "PLACE y")?,
+                            parse_number(&tokens[7], "PLACE z")?,
+                        ],
+                        rotation: parse_number(&tokens[9], "PLACE rotation")?,
+                    },
+                    span: SourceSpan {
+                        start: place_token.span.start,
+                        end: tokens[9].span.end,
+                        line: place_token.span.line,
+                        column: place_token.span.column,
+                    },
+                });
+                continue;
+            }
+
+            if tokens[0].text == "FLIGHT" {
+                if context == BlockContext::Flight {
+                    return Err(diagnostic(
+                        &tokens[0],
+                        "FLIGHT cannot be nested inside another FLIGHT",
+                    ));
+                }
+                // A flight may sit directly in an EFFECT block, but never
+                // inside REPEAT: its start time is relative to the effect.
+                if depth > 0 && context != BlockContext::Effect {
+                    return Err(diagnostic(
+                        &tokens[0],
+                        "FLIGHT cannot be nested inside REPEAT",
+                    ));
+                }
+                let flight_token = tokens[0].clone();
+                if tokens.len() != 7
+                    || tokens[2].text != "AT"
+                    || tokens[4].text != "LAYER"
+                    || tokens[6].text != "{"
+                {
+                    return Err(diagnostic(
+                        &flight_token,
+                        "FLIGHT syntax is `FLIGHT name AT seconds LAYER layer {`",
+                    ));
+                }
+                let name = tokens[1].text.clone();
+                let start = parse_number(&tokens[3], "FLIGHT start time")?;
+                if start < 0.0 {
+                    return Err(diagnostic(
+                        &tokens[3],
+                        "FLIGHT start time cannot be negative",
+                    ));
+                }
+                let layer = tokens[5].text.clone();
+                let body =
+                    self.parse_block(Some(flight_token.clone()), depth + 1, BlockContext::Flight)?;
+                if !matches!(
+                    body.first().map(|statement| &statement.command),
+                    Some(Command::Pose { .. })
+                ) {
+                    return Err(diagnostic(
+                        &flight_token,
+                        "FLIGHT must start with a POSE line",
+                    ));
+                }
+                statements.push(Statement {
+                    command: Command::Flight {
+                        name,
+                        start,
+                        layer,
+                        body,
+                    },
+                    span: flight_token.span,
+                });
+                continue;
+            }
+
             statements.push(parse_command(tokens)?);
         }
 
-        if let Some(header) = repeat_header {
-            return Err(diagnostic(&header, "REPEAT block is missing closing `}`"));
+        if let Some(header) = header {
+            return Err(diagnostic(
+                &header,
+                format!("{} block is missing closing `}}`", header.text),
+            ));
         }
         Ok(statements)
     }
@@ -396,6 +582,30 @@ fn parse_command(tokens: &[Token]) -> Result<Statement, Diagnostic> {
                 material: name(6)?,
             }
         }
+        "POSE" => {
+            require_len(12, "POSE x y z HEADING x y z RIGHT x y z")?;
+            if tokens[4].text != "HEADING" || tokens[8].text != "RIGHT" {
+                return Err(diagnostic(
+                    command_token,
+                    "Expected `POSE x y z HEADING x y z RIGHT x y z`",
+                ));
+            }
+            Command::Pose {
+                x: number(1, "POSE x")?,
+                y: number(2, "POSE y")?,
+                z: number(3, "POSE z")?,
+                heading: [
+                    number(5, "heading x")?,
+                    number(6, "heading y")?,
+                    number(7, "heading z")?,
+                ],
+                right: [
+                    number(9, "right x")?,
+                    number(10, "right y")?,
+                    number(11, "right z")?,
+                ],
+            }
+        }
         _ => {
             return Err(diagnostic(
                 command_token,
@@ -423,6 +633,8 @@ fn expanded_command_count(statements: &[Statement]) -> Option<usize> {
                 let body_count = expanded_command_count(body)?;
                 1usize.checked_add(body_count.checked_mul(*count)?)?
             }
+            Command::Flight { body, .. } => 1usize.checked_add(expanded_command_count(body)?)?,
+            Command::Effect { body, .. } => 1usize.checked_add(expanded_command_count(body)?)?,
             _ => 1,
         };
         total.checked_add(count)
@@ -433,19 +645,142 @@ fn expanded_command_count(statements: &[Statement]) -> Option<usize> {
 struct ValidationState {
     active_stroke: Option<SourceSpan>,
     names: HashSet<(TargetKind, String)>,
+    flight_names: HashSet<String>,
+    effect_names: HashSet<String>,
     geometry_vertices: usize,
+    flight_depth: usize,
+    repeat_depth: usize,
+}
+
+/// Rejects a heading or right axis that cannot span a pose.
+fn validate_axes(heading: [f32; 3], right: [f32; 3], span: SourceSpan) -> Result<(), Diagnostic> {
+    if heading
+        .iter()
+        .chain(right.iter())
+        .any(|value| !value.is_finite())
+    {
+        return Err(Diagnostic {
+            message: "POSE axes must be finite".to_string(),
+            span,
+        });
+    }
+    let length =
+        |axis: [f32; 3]| (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let heading_length = length(heading);
+    let right_length = length(right);
+    if heading_length < 1e-5 || right_length < 1e-5 {
+        return Err(Diagnostic {
+            message: "POSE axes must not be zero".to_string(),
+            span,
+        });
+    }
+    let cross = [
+        heading[1] * right[2] - heading[2] * right[1],
+        heading[2] * right[0] - heading[0] * right[2],
+        heading[0] * right[1] - heading[1] * right[0],
+    ];
+    if length(cross) < 1e-4 * heading_length * right_length {
+        return Err(Diagnostic {
+            message: "POSE heading and right axes must not be parallel".to_string(),
+            span,
+        });
+    }
+    Ok(())
 }
 
 fn validate_expanded(
     statements: &[Statement],
     state: &mut ValidationState,
 ) -> Result<(), Diagnostic> {
-    for statement in statements {
+    validate_block(statements, state, false)
+}
+
+/// `allow_pose` is true only for the first statement of a flight body.
+fn validate_block(
+    statements: &[Statement],
+    state: &mut ValidationState,
+    allow_pose: bool,
+) -> Result<(), Diagnostic> {
+    for (index, statement) in statements.iter().enumerate() {
         match &statement.command {
             Command::Repeat { count, body } => {
+                state.repeat_depth += 1;
                 for _ in 0..*count {
-                    validate_expanded(body, state)?;
+                    validate_block(body, state, false)?;
                 }
+                state.repeat_depth -= 1;
+            }
+            Command::Flight {
+                name,
+                start,
+                layer: _,
+                body,
+            } => {
+                if state.flight_depth > 0 {
+                    return Err(Diagnostic {
+                        message: "FLIGHT cannot be nested inside another FLIGHT".to_string(),
+                        span: statement.span,
+                    });
+                }
+                if state.repeat_depth > 0 {
+                    return Err(Diagnostic {
+                        message: "FLIGHT cannot be nested inside REPEAT".to_string(),
+                        span: statement.span,
+                    });
+                }
+                if state.active_stroke.is_some() {
+                    return Err(Diagnostic {
+                        message: "FLIGHT cannot start inside an open stroke".to_string(),
+                        span: statement.span,
+                    });
+                }
+                if !state.flight_names.insert(name.clone()) {
+                    return Err(Diagnostic {
+                        message: format!("duplicate FLIGHT name `{name}`"),
+                        span: statement.span,
+                    });
+                }
+                if !start.is_finite() || *start < 0.0 {
+                    return Err(Diagnostic {
+                        message: "FLIGHT start time must be finite and at or after zero"
+                            .to_string(),
+                        span: statement.span,
+                    });
+                }
+                state.flight_depth += 1;
+                validate_block(body, state, true)?;
+                state.flight_depth -= 1;
+                if state.active_stroke.is_some() {
+                    return Err(Diagnostic {
+                        message: format!("FLIGHT `{name}` ends with an open stroke"),
+                        span: statement.span,
+                    });
+                }
+            }
+            Command::Effect { name, body } => {
+                if state.flight_depth > 0 || state.repeat_depth > 0 {
+                    return Err(Diagnostic {
+                        message: "EFFECT must be a top-level block".to_string(),
+                        span: statement.span,
+                    });
+                }
+                if !state.effect_names.insert(name.clone()) {
+                    return Err(Diagnostic {
+                        message: format!("duplicate EFFECT name `{name}`"),
+                        span: statement.span,
+                    });
+                }
+                validate_block(body, state, false)?;
+            }
+            Command::Pose { heading, right, .. } => {
+                if !(allow_pose && index == 0 && state.flight_depth > 0) {
+                    return Err(Diagnostic {
+                        message: "POSE is only allowed as the first command inside FLIGHT"
+                            .to_string(),
+                        span: statement.span,
+                    });
+                }
+                validate_axes(*heading, *right, statement.span)?;
             }
             Command::Goto { .. } if state.active_stroke.is_some() => {
                 return Err(Diagnostic {
@@ -508,7 +843,9 @@ pub fn parse(source: &str) -> Result<Program, Vec<Diagnostic>> {
         lines: tokenize(source),
         index: 0,
     };
-    let statements = parser.parse_block(None, 0).map_err(|error| vec![error])?;
+    let statements = parser
+        .parse_block(None, 0, BlockContext::Top)
+        .map_err(|error| vec![error])?;
     let expanded = expanded_command_count(&statements).ok_or_else(|| {
         vec![Diagnostic {
             message: format!("expanded command limit of {MAX_EXPANSION} exceeded"),
@@ -540,6 +877,23 @@ pub fn parse(source: &str) -> Result<Program, Vec<Diagnostic>> {
 
     let mut state = ValidationState::default();
     validate_expanded(&statements, &mut state).map_err(|error| vec![error])?;
+    let effect_names = statements
+        .iter()
+        .filter_map(|statement| match &statement.command {
+            Command::Effect { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    for statement in &statements {
+        if let Command::Place { effect, .. } = &statement.command {
+            if !effect_names.contains(effect.as_str()) {
+                return Err(vec![Diagnostic {
+                    message: format!("PLACE refers to undefined EFFECT `{effect}`"),
+                    span: statement.span,
+                }]);
+            }
+        }
+    }
     if let Some(span) = state.active_stroke {
         return Err(vec![Diagnostic {
             message: "Program ends with an open stroke".to_string(),

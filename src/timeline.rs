@@ -1,7 +1,8 @@
 use crate::dsl::{
-    self, Command, Diagnostic, Direction, EventTiming, Program, SourceSpan, MAX_GEOMETRY,
+    self, Command, Diagnostic, Direction, EventTiming, Program, SourceSpan, Statement, MAX_GEOMETRY,
 };
 use glam::{Quat, Vec3};
+use std::collections::HashMap;
 
 pub use crate::dsl::TargetKind;
 
@@ -90,6 +91,8 @@ pub struct Stroke {
     pub layer: String,
     pub material: String,
     pub order: usize,
+    /// `0` for the main program, otherwise the placement that created it.
+    pub scope: u32,
     pub vertices: Vec<StrokeVertex>,
 }
 
@@ -103,6 +106,8 @@ pub struct Point {
     /// Position of the creating command in expanded source order. At equal
     /// scene times an object only exists for events that come later.
     pub order: usize,
+    /// `0` for the main program, otherwise the placement that created it.
+    pub scope: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +118,16 @@ pub struct Event {
     pub material: String,
     pub order: usize,
     pub span: SourceSpan,
+    /// Events only ever reach objects created by the same placement.
+    pub scope: u32,
+}
+
+/// Where one compiled flight came from: the effect definition and the index of
+/// the placement that instanced it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlightPlacement {
+    pub effect: String,
+    pub index: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -154,31 +169,32 @@ struct PoseSample {
     pose: Pose,
 }
 
+/// One `FLIGHT` block with its own global range, drawing cursor and pose. Its
+/// commands live on the shared scene clock, but its cursor never advances the
+/// main program.
 #[derive(Clone, Debug)]
-pub struct Timeline {
-    end: f32,
+pub struct FlightInfo {
+    pub name: String,
+    /// Unique row identity: the flight name for the main program, and
+    /// `effect#placement/flight` for a flight instanced by a placement.
+    pub key: String,
+    /// `None` for a flight written directly in the program.
+    pub placement: Option<FlightPlacement>,
+    pub layer: String,
+    pub start: f32,
+    pub end: f32,
+    pub span: SourceSpan,
+    initial: Pose,
     poses: Vec<PoseSample>,
-    points: Vec<Point>,
-    strokes: Vec<Stroke>,
-    movements: Vec<Movement>,
-    position_actions: Vec<PositionAction>,
-    events: Vec<Event>,
-    boundaries: Vec<f32>,
-    layers: Vec<Layer>,
-    timings: Vec<StatementTiming>,
+    positions: Vec<PositionAction>,
 }
 
-impl Timeline {
-    pub fn scene_end(&self) -> f32 {
-        self.end
-    }
-
-    /// Drawing pose at a scene time. Orientation comes from the last rotation
-    /// command at or before the time; position is interpolated through the
-    /// active movement exactly as the rendered Wisp is.
+impl FlightInfo {
+    /// Pose of this flight alone at a global scene time. Before its start the
+    /// flight is still on its start pose; after its end it holds the final one.
     pub fn pose_at(&self, time: f32) -> Pose {
         let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
-        let mut pose = Pose::default();
+        let mut pose = self.initial;
         for sample in &self.poses {
             if sample.time <= time {
                 pose = sample.pose;
@@ -187,7 +203,49 @@ impl Timeline {
             }
         }
         Pose {
-            position: position_at(self, time),
+            position: interpolate_position(&self.positions, self.initial.position, time),
+            ..pose
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Timeline {
+    end: f32,
+    main_poses: Vec<PoseSample>,
+    points: Vec<Point>,
+    strokes: Vec<Stroke>,
+    movements: Vec<Movement>,
+    main_movements: Vec<Movement>,
+    main_positions: Vec<PositionAction>,
+    events: Vec<Event>,
+    boundaries: Vec<f32>,
+    layers: Vec<Layer>,
+    timings: Vec<StatementTiming>,
+    flights: Vec<FlightInfo>,
+}
+
+impl Timeline {
+    pub fn scene_end(&self) -> f32 {
+        self.end
+    }
+
+    /// Drawing pose of the main program at a scene time. Orientation comes from
+    /// the last rotation command at or before the time; position is
+    /// interpolated through the active movement exactly as the rendered Wisp
+    /// is. Flights never change this pose.
+    pub fn pose_at(&self, time: f32) -> Pose {
+        let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+        let mut pose = Pose::default();
+        for sample in &self.main_poses {
+            if sample.time <= time {
+                pose = sample.pose;
+            } else {
+                break;
+            }
+        }
+        Pose {
+            position: interpolate_position(&self.main_positions, Vec3::ZERO, time),
             ..pose
         }
     }
@@ -195,16 +253,36 @@ impl Timeline {
     /// Program cursor time of the last drawing command, used as the default
     /// absolute time for a new `AT` event.
     pub fn end_pose_time(&self) -> f32 {
-        self.poses.last().map(|sample| sample.time).unwrap_or(0.0)
+        self.main_poses
+            .last()
+            .map(|sample| sample.time)
+            .unwrap_or(0.0)
     }
 
     /// Pose after every command: the end of the program's drawing, ignoring
     /// later absolute `AT` events.
     pub fn end_pose(&self) -> Pose {
-        self.poses
+        self.main_poses
             .last()
             .map(|sample| sample.pose)
             .unwrap_or_default()
+    }
+
+    pub fn flights(&self) -> &[FlightInfo] {
+        &self.flights
+    }
+
+    pub fn flight(&self, name: &str) -> Option<&FlightInfo> {
+        self.flights.iter().find(|flight| flight.name == name)
+    }
+
+    pub fn flight_by_key(&self, key: &str) -> Option<&FlightInfo> {
+        self.flights.iter().find(|flight| flight.key == key)
+    }
+
+    /// Pose of one named flight at a global time, or `None` if it is unknown.
+    pub fn flight_pose_at(&self, name: &str, time: f32) -> Option<Pose> {
+        self.flight(name).map(|flight| flight.pose_at(time))
     }
 
     pub fn movements(&self) -> &[Movement] {
@@ -280,6 +358,18 @@ impl SceneState {
     }
 }
 
+/// Rigid placement applied while one effect placement compiles: translate by
+/// `offset`, rotate about world Z and shift absolute event times by
+/// `time_offset`. `scope` keeps its objects apart from every other placement.
+#[derive(Clone, Debug)]
+struct PlacementTransform {
+    offset: Vec3,
+    rotation: Quat,
+    time_offset: f32,
+    effect: String,
+    index: usize,
+}
+
 struct Compiler {
     position: Vec3,
     heading: Vec3,
@@ -291,6 +381,9 @@ struct Compiler {
     points: Vec<Point>,
     strokes: Vec<Stroke>,
     movements: Vec<Movement>,
+    main_movements: Vec<Movement>,
+    /// Position actions of the pose currently being compiled. A flight swaps
+    /// its own list in, so it can never move the main program.
     position_actions: Vec<PositionAction>,
     events: Vec<Event>,
     boundaries: Vec<f32>,
@@ -299,6 +392,14 @@ struct Compiler {
     poses: Vec<PoseSample>,
     expanded_order: usize,
     geometry_vertices: usize,
+    flight_depth: usize,
+    flights: Vec<FlightInfo>,
+    effects: HashMap<String, Vec<Statement>>,
+    placement_counts: HashMap<String, usize>,
+    active_placement: Option<PlacementTransform>,
+    /// Scope of the objects being compiled right now; `0` is the main program.
+    scope: u32,
+    next_scope: u32,
 }
 
 impl Compiler {
@@ -314,6 +415,7 @@ impl Compiler {
             points: Vec::new(),
             strokes: Vec::new(),
             movements: Vec::new(),
+            main_movements: Vec::new(),
             position_actions: Vec::new(),
             events: Vec::new(),
             boundaries: vec![0.0],
@@ -329,6 +431,22 @@ impl Compiler {
             }],
             expanded_order: 0,
             geometry_vertices: 0,
+            flight_depth: 0,
+            flights: Vec::new(),
+            effects: HashMap::new(),
+            placement_counts: HashMap::new(),
+            active_placement: None,
+            scope: 0,
+            next_scope: 1,
+        }
+    }
+
+    /// Definitions are collected first so a `PLACE` may appear before them.
+    fn collect_effects(&mut self, statements: &[Statement]) {
+        for statement in statements {
+            if let Command::Effect { name, body } = &statement.command {
+                self.effects.insert(name.clone(), body.clone());
+            }
         }
     }
 
@@ -351,6 +469,29 @@ impl Compiler {
                         self.compile_statements(body)?;
                     }
                 }
+                Command::Pose { .. } => {
+                    return Err(self.diagnostic(
+                        statement.span,
+                        "POSE is only allowed as the first command inside FLIGHT",
+                    ));
+                }
+                Command::Flight {
+                    name,
+                    start,
+                    layer,
+                    body,
+                } => {
+                    self.compile_flight(name, name, *start, layer, body, statement.span)?;
+                }
+                Command::Effect { .. } => {}
+                Command::Place {
+                    effect,
+                    start,
+                    position,
+                    rotation,
+                } => {
+                    self.compile_placement(effect, *start, position, *rotation, statement.span)?;
+                }
                 Command::Layer { name } => {
                     self.active_layer.clone_from(name);
                     if !self.layers.iter().any(|layer| layer.name == *name) {
@@ -369,7 +510,11 @@ impl Compiler {
                             "GOTO is not allowed inside an open stroke",
                         ));
                     }
-                    self.position = Vec3::new(*x, *y, *z);
+                    let target = Vec3::new(*x, *y, *z);
+                    self.position = match &self.active_placement {
+                        Some(transform) => transform.offset + transform.rotation * target,
+                        None => target,
+                    };
                     self.position_actions.push(PositionAction::Goto {
                         time: self.cursor,
                         position: self.position,
@@ -384,6 +529,7 @@ impl Compiler {
                         position: self.position,
                         birth: self.cursor,
                         order: statement_order,
+                        scope: self.scope,
                     });
                     self.geometry_vertices = self.geometry_vertices.saturating_add(1);
                     self.boundaries.push(self.cursor);
@@ -399,6 +545,7 @@ impl Compiler {
                         layer: self.active_layer.clone(),
                         material: material.clone(),
                         order: statement_order,
+                        scope: self.scope,
                         vertices: vec![StrokeVertex {
                             position: self.position,
                             birth: self.cursor,
@@ -454,6 +601,9 @@ impl Compiler {
                         span: statement.span,
                     };
                     self.movements.push(movement.clone());
+                    if self.flight_depth == 0 {
+                        self.main_movements.push(movement.clone());
+                    }
                     self.position_actions.push(PositionAction::Move(movement));
                     if let Some(stroke_index) = self.active_stroke {
                         self.strokes[stroke_index].vertices.push(StrokeVertex {
@@ -496,8 +646,16 @@ impl Compiler {
                     name,
                     material,
                 } => {
+                    // Inside an effect the written time is relative to the
+                    // effect's own zero, so every placement keeps the timing.
                     let time = match timing {
-                        EventTiming::At => *seconds,
+                        EventTiming::At => {
+                            *seconds
+                                + self
+                                    .active_placement
+                                    .as_ref()
+                                    .map_or(0.0, |transform| transform.time_offset)
+                        }
                         EventTiming::Offset => self.cursor + seconds,
                     };
                     if !time.is_finite() || time < 0.0 {
@@ -514,6 +672,7 @@ impl Compiler {
                         material: material.clone(),
                         order: self.expanded_order,
                         span: statement.span,
+                        scope: self.scope,
                     });
                     self.boundaries.push(time);
                 }
@@ -545,18 +704,199 @@ impl Compiler {
         Ok(())
     }
 
+    /// Instances one effect: every flight inside it is compiled with the
+    /// placement's transform, its own scope and the placement's start time.
+    fn compile_placement(
+        &mut self,
+        effect: &str,
+        start: f32,
+        position: &[f32; 3],
+        rotation: f32,
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        let Some(body) = self.effects.get(effect).cloned() else {
+            return Err(
+                self.diagnostic(span, format!("PLACE refers to undefined EFFECT `{effect}`"))
+            );
+        };
+        let index = {
+            let count = self.placement_counts.entry(effect.to_string()).or_insert(0);
+            let index = *count;
+            *count += 1;
+            index
+        };
+        let outer_scope = self.scope;
+        self.scope = self.next_scope;
+        self.next_scope += 1;
+        let outer = self.active_placement.replace(PlacementTransform {
+            offset: Vec3::from_array(*position),
+            rotation: Quat::from_rotation_z(rotation.to_radians()),
+            time_offset: start,
+            effect: effect.to_string(),
+            index,
+        });
+        let mut result = Ok(());
+        for statement in &body {
+            let Command::Flight {
+                name,
+                start: relative,
+                layer,
+                body: flight_body,
+            } = &statement.command
+            else {
+                continue;
+            };
+            let key = format!("{effect}#{index}/{name}");
+            result = self.compile_flight(
+                name,
+                &key,
+                start + relative,
+                layer,
+                flight_body,
+                statement.span,
+            );
+            if result.is_err() {
+                break;
+            }
+        }
+        self.active_placement = outer;
+        self.scope = outer_scope;
+        result
+    }
+
+    /// Compiles one `FLIGHT` body with its own cursor, pose and layer. The
+    /// main program's state is restored untouched afterwards.
+    fn compile_flight(
+        &mut self,
+        name: &str,
+        key: &str,
+        start: f32,
+        layer: &str,
+        body: &[dsl::Statement],
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        let Some(dsl::Statement {
+            command:
+                Command::Pose {
+                    x,
+                    y,
+                    z,
+                    heading,
+                    right,
+                },
+            ..
+        }) = body.first()
+        else {
+            return Err(self.diagnostic(span, "FLIGHT must start with a POSE line"));
+        };
+        let mut heading = normalize_axis(*heading, Vec3::Y);
+        let mut right = normalize_axis(*right, Vec3::X);
+        let mut position = Vec3::new(*x, *y, *z);
+        if let Some(transform) = &self.active_placement {
+            position = transform.offset + transform.rotation * position;
+            heading = (transform.rotation * heading).normalize();
+            right = (transform.rotation * right).normalize();
+        }
+        let initial = Pose {
+            position,
+            heading,
+            right,
+        };
+        if !start.is_finite() || start < 0.0 {
+            return Err(self.diagnostic(
+                span,
+                "FLIGHT start time must be finite and at or after zero",
+            ));
+        }
+        if !self.layers.iter().any(|existing| existing.name == layer) {
+            self.layers.push(Layer {
+                name: layer.to_string(),
+                birth: start,
+                order: self.expanded_order,
+            });
+        }
+
+        let saved = (
+            self.position,
+            self.heading,
+            self.right,
+            self.cursor,
+            std::mem::take(&mut self.active_layer),
+            self.active_stroke,
+            self.active_stroke_span,
+        );
+        let saved_positions = std::mem::take(&mut self.position_actions);
+        let saved_poses = std::mem::take(&mut self.poses);
+
+        self.position = initial.position;
+        self.heading = initial.heading;
+        self.right = initial.right;
+        self.cursor = start;
+        self.active_layer = layer.to_string();
+        self.active_stroke = None;
+        self.active_stroke_span = None;
+        self.poses.push(PoseSample {
+            time: start,
+            pose: initial,
+        });
+        self.boundaries.push(start);
+        self.flight_depth += 1;
+        let result = self.compile_statements(&body[1..]);
+        self.flight_depth -= 1;
+
+        let open_stroke = self.active_stroke_span;
+        let end = self.cursor;
+        let positions = std::mem::replace(&mut self.position_actions, saved_positions);
+        let poses = std::mem::replace(&mut self.poses, saved_poses);
+        (
+            self.position,
+            self.heading,
+            self.right,
+            self.cursor,
+            self.active_layer,
+            self.active_stroke,
+            self.active_stroke_span,
+        ) = saved;
+        result?;
+        if let Some(stroke_span) = open_stroke {
+            return Err(Diagnostic {
+                message: format!("FLIGHT `{name}` ends with an open stroke"),
+                span: stroke_span,
+            });
+        }
+        self.flights.push(FlightInfo {
+            name: name.to_string(),
+            key: key.to_string(),
+            placement: self
+                .active_placement
+                .as_ref()
+                .map(|transform| FlightPlacement {
+                    effect: transform.effect.clone(),
+                    index: transform.index,
+                }),
+            layer: layer.to_string(),
+            start,
+            end,
+            span,
+            initial,
+            poses,
+            positions,
+        });
+        Ok(())
+    }
+
     fn validate_events(&self) -> Result<(), Diagnostic> {
         for event in &self.events {
             let target = match event.kind {
                 TargetKind::Point => self
                     .points
                     .iter()
-                    .find(|point| point.name == event.name)
+                    .find(|point| point.name == event.name && point.scope == event.scope)
                     .map(|point| (point.birth, point.order)),
                 TargetKind::Stroke => self
                     .strokes
                     .iter()
-                    .find(|stroke| stroke.name == event.name)
+                    .find(|stroke| stroke.name == event.name && stroke.scope == event.scope)
                     .map(|stroke| {
                         (
                             stroke.vertices.first().map_or(0.0, |vertex| vertex.birth),
@@ -621,6 +961,7 @@ fn normalize_stroke(stroke: &mut Stroke) {
 
 pub fn compile(program: &Program) -> Result<Timeline, Vec<Diagnostic>> {
     let mut compiler = Compiler::new();
+    compiler.collect_effects(&program.statements);
     compiler
         .compile_statements(&program.statements)
         .map_err(|error| vec![error])?;
@@ -644,22 +985,29 @@ pub fn compile(program: &Program) -> Result<Timeline, Vec<Diagnostic>> {
         .iter()
         .map(|event| event.time)
         .fold(0.0f32, f32::max);
-    let end = compiler.cursor.max(latest_event);
+    let latest_flight = compiler
+        .flights
+        .iter()
+        .map(|flight| flight.end)
+        .fold(0.0f32, f32::max);
+    let end = compiler.cursor.max(latest_event).max(latest_flight);
     compiler.boundaries.push(end);
     compiler.boundaries.sort_by(f32::total_cmp);
     compiler.boundaries.dedup_by(|left, right| *left == *right);
 
     Ok(Timeline {
         end,
-        poses: compiler.poses,
+        main_poses: compiler.poses,
         points: compiler.points,
         strokes: compiler.strokes,
         movements: compiler.movements,
-        position_actions: compiler.position_actions,
+        main_movements: compiler.main_movements,
+        main_positions: compiler.position_actions,
         events: compiler.events,
         boundaries: compiler.boundaries,
         layers: compiler.layers,
         timings: compiler.timings,
+        flights: compiler.flights,
     })
 }
 
@@ -680,15 +1028,51 @@ pub fn compile_source(source: &str) -> Result<Timeline, String> {
     })
 }
 
+/// Czech explanation for a compile failure caused by an event that would run
+/// before its target exists. The compiler keeps its own English message for
+/// tile diagnostics; the editor shows this text when a rejected edit is
+/// otherwise only a wall of compiler output.
+pub fn explain_event_order_error(message: &str) -> Option<String> {
+    // Compiled messages carry a `line:column:` prefix, so the marker is searched
+    // for rather than anchored.
+    let start = message.find("event target ")?;
+    let rest = &message[start..];
+    let name = rest.split('`').nth(1).unwrap_or("?");
+    if rest.contains("does not exist") {
+        return Some(format!(
+            "Změna odmítnuta: událost pro `{name}` by mířila na cíl, který v novém čase neexistuje."
+        ));
+    }
+    if rest.contains("is created after event time")
+        || rest.contains("is created at the same time but after the event")
+    {
+        return Some(format!(
+            "Změna odmítnuta: událost pro `{name}` by nastala dřív, než tento cíl vznikne."
+        ));
+    }
+    None
+}
+
 /// At the same scene time an object exists for an event only when its creating
 /// command comes before the event in expanded source order.
 fn created_before_event(birth: f32, order: usize, event: &Event) -> bool {
     birth < event.time || (birth == event.time && order < event.order)
 }
 
-fn position_at(timeline: &Timeline, time: f32) -> Vec3 {
-    let mut position = Vec3::ZERO;
-    for action in &timeline.position_actions {
+/// Normalizes a pose axis, falling back to `fallback` for a zero vector. The
+/// parser rejects zero and parallel axes, so this only guards hand-built ones.
+fn normalize_axis(axis: [f32; 3], fallback: Vec3) -> Vec3 {
+    let vector = Vec3::from_array(axis);
+    if vector.is_finite() && vector.length_squared() > 1e-10 {
+        vector.normalize()
+    } else {
+        fallback
+    }
+}
+
+fn interpolate_position(actions: &[PositionAction], initial: Vec3, time: f32) -> Vec3 {
+    let mut position = initial;
+    for action in actions {
         match action {
             PositionAction::Move(movement) => {
                 if time < movement.start {
@@ -744,6 +1128,7 @@ fn visible_stroke(stroke: &Stroke, time: f32) -> Option<Stroke> {
         layer: stroke.layer.clone(),
         material: stroke.material.clone(),
         order: stroke.order,
+        scope: stroke.scope,
         vertices: visible,
     })
 }
@@ -767,10 +1152,13 @@ pub fn evaluate(timeline: &Timeline, scene_time: f32) -> SceneState {
         .collect::<Vec<_>>();
 
     for event in timeline.events.iter().filter(|event| event.time <= time) {
+        // An event only reaches objects of the same placement, so one copy can
+        // never recolour another copy's point or stroke.
         match event.kind {
             TargetKind::Point => {
                 if let Some(point) = points.iter_mut().find(|point| {
                     point.name == event.name
+                        && point.scope == event.scope
                         && created_before_event(point.birth, point.order, event)
                 }) {
                     point.material.clone_from(&event.material);
@@ -779,6 +1167,7 @@ pub fn evaluate(timeline: &Timeline, scene_time: f32) -> SceneState {
             TargetKind::Stroke => {
                 if let Some(stroke) = strokes.iter_mut().find(|stroke| {
                     stroke.name == event.name
+                        && stroke.scope == event.scope
                         && stroke.vertices.first().is_some_and(|vertex| {
                             created_before_event(vertex.birth, stroke.order, event)
                         })
@@ -789,12 +1178,14 @@ pub fn evaluate(timeline: &Timeline, scene_time: f32) -> SceneState {
             TargetKind::Layer => {
                 for point in points.iter_mut().filter(|point| {
                     point.layer == event.name
+                        && point.scope == event.scope
                         && created_before_event(point.birth, point.order, event)
                 }) {
                     point.material.clone_from(&event.material);
                 }
                 for stroke in strokes.iter_mut().filter(|stroke| {
                     stroke.layer == event.name
+                        && stroke.scope == event.scope
                         && stroke.vertices.first().is_some_and(|vertex| {
                             created_before_event(vertex.birth, stroke.order, event)
                         })
@@ -806,13 +1197,13 @@ pub fn evaluate(timeline: &Timeline, scene_time: f32) -> SceneState {
     }
 
     let active_movement = timeline
-        .movements
+        .main_movements
         .iter()
         .find(|movement| time >= movement.start && time < movement.end)
         .cloned();
 
     SceneState {
-        wisp: position_at(timeline, time),
+        wisp: interpolate_position(&timeline.main_positions, Vec3::ZERO, time),
         points,
         strokes,
         active_movement,

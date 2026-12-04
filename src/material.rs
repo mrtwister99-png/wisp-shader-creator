@@ -6,7 +6,7 @@ const MAX_TOKENS: usize = 4_096;
 const MAX_STATEMENTS: usize = 256;
 const MAX_EXPRESSION_DEPTH: usize = 64;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MaterialRule {
     pub name: String,
     pub source: String,
@@ -60,6 +60,77 @@ impl MaterialRegistry {
             .iter()
             .map(|(name, material)| format!("{}:{}:{}\n", name.len(), name, material.wgsl_source))
             .collect()
+    }
+}
+
+/// The longest material name accepted. Names travel through the DSL as a
+/// single token, so they stay short and readable.
+pub const MAX_MATERIAL_NAME_CHARS: usize = 32;
+
+/// A brand new material must be valid, usable and visibly its own colour, so a
+/// fresh rule never looks like an accident.
+pub const NEW_MATERIAL_SOURCE: &str = "color = vec3(0.35, 0.85, 0.95);\nemission = 1.6;";
+
+/// Example material authored in this milestone: a freshly drawn part is warm
+/// and bright, an older part cools into blue. The transition comes from
+/// `age`, the time since the vertex was drawn, so it survives moving a flight
+/// to a later scene time: the newly drawn tip always starts light.
+pub const COOLING_SPARK_SOURCE: &str = r#"// Čerstvá část je světlá, starší chladne do modré. Rozhoduje stáří (age).
+let heat = smoothstep(0.0, 1.4, age);
+color = mix(vec3(1.0, 0.93, 0.72), vec3(0.05, 0.25, 0.9), heat);
+emission = 2.8 + (0.5 - 2.8) * heat;"#;
+
+pub fn cooling_spark_rule() -> MaterialRule {
+    MaterialRule {
+        name: "chladnouci_jiskra".to_string(),
+        source: COOLING_SPARK_SOURCE.to_string(),
+    }
+}
+
+/// Material names are written into the DSL verbatim, so they must be one
+/// plain token: a letter or underscore, then letters, digits or underscores.
+/// Diacritics are refused rather than transliterated, because the DSL and the
+/// project file would then disagree about the same material.
+pub fn validate_material_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Název materiálu nesmí být prázdný.".to_string());
+    }
+    if name.trim() != name {
+        return Err("Název materiálu nesmí začínat ani končit mezerou.".to_string());
+    }
+    if name.chars().count() > MAX_MATERIAL_NAME_CHARS {
+        return Err(format!(
+            "Název materiálu může mít nejvýš {MAX_MATERIAL_NAME_CHARS} znaků."
+        ));
+    }
+    let mut characters = name.chars();
+    let first = characters.next().expect("empty names are refused above");
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return Err("Název materiálu musí začínat písmenem nebo podtržítkem.".to_string());
+    }
+    if !characters.all(|character| character.is_ascii_alphanumeric() || character == '_') {
+        return Err(
+            "Název materiálu smí obsahovat jen písmena bez diakritiky, číslice a podtržítko."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Returns `base`, or `base_2`, `base_3`, … so a new material never collides
+/// with a name that is already in the project.
+pub fn unique_material_name<'a>(existing: impl IntoIterator<Item = &'a str>, base: &str) -> String {
+    let names = existing.into_iter().collect::<Vec<_>>();
+    if !names.contains(&base) {
+        return base.to_string();
+    }
+    let mut index = 2usize;
+    loop {
+        let candidate = format!("{base}_{index}");
+        if !names.contains(&candidate.as_str()) {
+            return candidate;
+        }
+        index += 1;
     }
 }
 

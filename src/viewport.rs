@@ -1,12 +1,19 @@
 use glam::{Mat4, Vec2, Vec3};
 
 const FIELD_OF_VIEW: f32 = 45.0_f32.to_radians();
+/// Distance change per wheel unit. Kept small so close inspection is precise.
+const ZOOM_DISTANCE_PER_SCROLL: f32 = 0.005;
 pub const MIN_CAMERA_DISTANCE: f32 = 0.5;
 pub const MAX_CAMERA_DISTANCE: f32 = 1000.0;
 pub const MIN_CAMERA_PITCH: f32 = -1.45;
 pub const MAX_CAMERA_PITCH: f32 = 1.45;
 pub const MAX_CAMERA_TARGET: f32 = 1_000_000.0;
 pub const MAX_CAMERA_PAN: f32 = 100_000.0;
+/// Free-look sensitivity in first person. It only rotates the camera, never
+/// the Wisp.
+pub const LOOK_RADIANS_PER_PIXEL: f32 = 0.008;
+/// Free-look pitch limit, just short of straight up or down.
+pub const MAX_LOOK_PITCH: f32 = 1.5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Camera {
@@ -38,8 +45,8 @@ impl Camera {
     }
 
     pub fn zoom(&mut self, wheel_delta: f32) {
-        self.distance =
-            (self.distance - wheel_delta * 0.02).clamp(MIN_CAMERA_DISTANCE, MAX_CAMERA_DISTANCE);
+        self.distance = (self.distance - wheel_delta * ZOOM_DISTANCE_PER_SCROLL)
+            .clamp(MIN_CAMERA_DISTANCE, MAX_CAMERA_DISTANCE);
     }
 
     pub fn pan_screen(&mut self, delta: Vec2, viewport_size: Vec2) {
@@ -162,6 +169,37 @@ impl ViewBasis {
         };
         let right = right.normalize_or_zero();
         let right = if right == Vec3::ZERO { Vec3::X } else { right };
+        let up = right.cross(forward).normalize_or_zero();
+        Self {
+            position,
+            forward,
+            right,
+            up,
+            pan: Vec2::ZERO,
+        }
+    }
+
+    /// First-person view with a temporary free-look offset. The offset rotates
+    /// only the camera basis; the Wisp's pose and heading are untouched.
+    pub fn first_person_look(
+        position: Vec3,
+        heading: Vec3,
+        right: Vec3,
+        yaw: f32,
+        pitch: f32,
+    ) -> Self {
+        let basis = Self::first_person(position, heading, right);
+        let yaw = if yaw.is_finite() { yaw } else { 0.0 };
+        let pitch = if pitch.is_finite() {
+            pitch.clamp(-MAX_LOOK_PITCH, MAX_LOOK_PITCH)
+        } else {
+            0.0
+        };
+        let (sin_yaw, cos_yaw) = yaw.sin_cos();
+        let right = (basis.right * cos_yaw - basis.forward * sin_yaw).normalize_or_zero();
+        let forward = (basis.forward * cos_yaw + basis.right * sin_yaw).normalize_or_zero();
+        let (sin_pitch, cos_pitch) = pitch.sin_cos();
+        let forward = (forward * cos_pitch + basis.up * sin_pitch).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
         Self {
             position,

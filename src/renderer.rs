@@ -49,6 +49,7 @@ mod tests {
                 position: Vec3::splat(4.0),
                 birth: 0.0,
                 order: 1,
+                scope: 0,
             }],
             strokes: Vec::new(),
             active_movement: None,

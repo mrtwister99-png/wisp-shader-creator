@@ -23,6 +23,86 @@ fn tile_edits_round_trip_through_source() {
     assert!(editor.source().contains("DOWN 13.75 OVER 2.25"));
 }
 
+const FLIGHT_SOURCE: &str = r#"LAYER spirala
+BEGIN_STROKE coil MATERIAL pulse
+FORWARD 1 OVER 1
+END_STROKE
+
+FLIGHT jiskra AT 0.8 LAYER jiskry {
+    POSE 0 0 1 HEADING 0 1 0 RIGHT 1 0 0
+    BEGIN_STROKE spark MATERIAL cyan
+    FORWARD 1 OVER 1
+    END_STROKE
+}
+"#;
+
+#[test]
+fn a_flight_is_one_editable_group_with_its_children() {
+    let editor = EditorModel::from_source(FLIGHT_SOURCE).unwrap();
+    assert_eq!(editor.source(), FLIGHT_SOURCE);
+    assert_eq!(editor.flight_names(), vec!["jiskra".to_string()]);
+
+    let tiles = editor.tiles();
+    let flight = tiles
+        .iter()
+        .find(|tile| matches!(tile.command, Command::Flight { .. }))
+        .expect("the flight is one tile");
+    assert!(tiles.iter().any(
+        |tile| tile.path == [flight.path[0], 0] && matches!(tile.command, Command::Pose { .. })
+    ));
+    assert!(tiles.iter().any(|tile| tile.path == [flight.path[0], 2]));
+
+    // Editing the start moves only this flight, never its body or the main program.
+    let mut moved = editor.clone();
+    moved
+        .edit_command(
+            &flight.path,
+            Command::Flight {
+                name: "jiskra".to_string(),
+                start: 1.25,
+                layer: "jiskry".to_string(),
+                body: match &flight.command {
+                    Command::Flight { body, .. } => body.clone(),
+                    _ => unreachable!(),
+                },
+            },
+        )
+        .unwrap();
+    assert!(moved
+        .source()
+        .contains("FLIGHT jiskra AT 1.25 LAYER jiskry {"));
+    assert!(moved
+        .source()
+        .contains("FORWARD 1 OVER 1\n    END_STROKE\n}"));
+    let reparsed = EditorModel::from_source(moved.source()).unwrap();
+    assert_eq!(reparsed.program(), moved.program());
+
+    // New steps go to the end of the flight body.
+    let mut grown = editor.clone();
+    let path = grown
+        .insert_into(&flight.path, Command::Wait { seconds: 0.5 })
+        .unwrap();
+    assert_eq!(path, vec![flight.path[0], 4]);
+    assert!(grown.source().ends_with("    WAIT 0.5\n}\n"));
+}
+
+#[test]
+fn deleting_a_flight_removes_the_whole_block() {
+    let mut editor = EditorModel::from_source(FLIGHT_SOURCE).unwrap();
+
+    let path = editor
+        .tiles()
+        .into_iter()
+        .find(|tile| matches!(tile.command, Command::Flight { .. }))
+        .unwrap()
+        .path;
+    editor.delete_command(&path).unwrap();
+
+    assert!(!editor.source().contains("FLIGHT"));
+    assert!(editor.source().contains("BEGIN_STROKE coil"));
+    assert!(editor.flight_names().is_empty());
+}
+
 #[test]
 fn source_edits_rebuild_nested_repeat_tiles() {
     let mut editor = EditorModel::from_source("WAIT 1").unwrap();
@@ -354,4 +434,102 @@ fn renaming_a_point_updates_its_events_atomically() {
 
     editor.move_tile_by(&[0], false).unwrap();
     assert!(editor.source().starts_with("POINT b MATERIAL cyan"));
+}
+
+const NESTED_FLIGHT_SOURCE: &str = r#"LAYER spirala
+BEGIN_STROKE coil MATERIAL pulse
+FORWARD 1 OVER 1
+END_STROKE
+
+FLIGHT jiskra AT 0.5 LAYER jiskry {
+    POSE 0 0 1 HEADING 0 1 0 RIGHT 1 0 0
+    BEGIN_STROKE spark MATERIAL cyan
+    REPEAT 3 {
+        FORWARD 0.5 OVER 0.5
+        WAIT 0.25
+    }
+    END_STROKE
+}
+"#;
+
+#[test]
+fn a_move_and_a_wait_inside_a_flight_repeat_are_editable_cards() {
+    let mut editor = EditorModel::from_source(NESTED_FLIGHT_SOURCE).unwrap();
+    let tiles = editor.tiles();
+
+    // Every DSL statement is exactly one card, also inside FLIGHT and REPEAT.
+    let mut paths = tiles
+        .iter()
+        .map(|tile| tile.path.clone())
+        .collect::<Vec<_>>();
+    let card_count = paths.len();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(
+        paths.len(),
+        card_count,
+        "no command appears twice in the tree"
+    );
+
+    let repeat_path = tiles
+        .iter()
+        .find(|tile| matches!(tile.command, Command::Repeat { .. }))
+        .expect("the flight contains a repeat group")
+        .path
+        .clone();
+    let nested_move = tiles
+        .iter()
+        .find(|tile| {
+            tile.path.starts_with(&repeat_path)
+                && tile.path.len() == repeat_path.len() + 1
+                && matches!(tile.command, Command::Move { .. })
+        })
+        .expect("the repeat body has an editable move")
+        .path
+        .clone();
+    let nested_wait = tiles
+        .iter()
+        .find(|tile| {
+            tile.path.starts_with(&repeat_path)
+                && tile.path.len() == repeat_path.len() + 1
+                && matches!(tile.command, Command::Wait { .. })
+        })
+        .expect("the repeat body has an editable wait")
+        .path
+        .clone();
+
+    editor
+        .edit_command(
+            &nested_move,
+            Command::Move {
+                direction: Direction::Forward,
+                distance: 0.5,
+                duration: 0.75,
+            },
+        )
+        .unwrap();
+    assert!(editor.source().contains("FORWARD 0.5 OVER 0.75"));
+    assert!(
+        matches!(editor.program().statements[2].command, Command::Move { duration, .. } if (duration - 1.0).abs() < 1e-6),
+        "the spiral's own move must stay untouched"
+    );
+
+    editor
+        .edit_command(&nested_wait, Command::Wait { seconds: 0.5 })
+        .unwrap();
+    assert!(editor.source().contains("WAIT 0.5"));
+    assert!(!editor.source().contains("WAIT 0.25"));
+
+    // The edit reaches the right command in the DSL, not just the source text.
+    let program = editor.program();
+    let Command::Flight { body, .. } = &program.statements[4].command else {
+        panic!("expected the flight at the end of the program");
+    };
+    let Command::Repeat { body, .. } = &body[2].command else {
+        panic!("expected the repeat inside the flight");
+    };
+    assert!(
+        matches!(body[0].command, Command::Move { duration, .. } if (duration - 0.75).abs() < 1e-6)
+    );
+    assert!(matches!(body[1].command, Command::Wait { seconds } if (seconds - 0.5).abs() < 1e-6));
 }

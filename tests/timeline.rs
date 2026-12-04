@@ -14,6 +14,213 @@ fn neon_helix_source() -> String {
 }
 
 #[test]
+fn the_built_in_late_spark_source_compiles_as_shipped() {
+    let source = Project::late_spark().source;
+    assert!(
+        source.contains("OFFSET -1.5"),
+        "the shipped sample keeps the space that separates the command from the number"
+    );
+    assert!(!source.contains("OFFSET-1.5"));
+
+    let timeline =
+        compile(&source).expect("the shipped sample must compile through compile_source");
+    assert_eq!(timeline.scene_end(), 5.0);
+}
+
+/// The acceptance program: a growing spiral and a spark that flies during it.
+const SPIRAL_AND_SPARK: &str = r#"LAYER spirala
+BEGIN_STROKE coil MATERIAL pulse
+REPEAT 24 {
+  FORWARD 0.25 OVER 0.1
+  YAW 15
+  PITCH 2
+}
+END_STROKE
+
+FLIGHT jiskra AT 0.8 LAYER jiskry {
+  POSE 0 0 1 HEADING 0 1 0 RIGHT 1 0 0
+  BEGIN_STROKE spark MATERIAL cyan
+  FORWARD 1 OVER 1
+  END_STROKE
+}
+"#;
+
+#[test]
+fn a_flight_runs_on_the_shared_clock_without_moving_the_main_program() {
+    let timeline = compile(SPIRAL_AND_SPARK).unwrap();
+    let without_flight = compile(
+        r#"LAYER spirala
+BEGIN_STROKE coil MATERIAL pulse
+REPEAT 24 {
+  FORWARD 0.25 OVER 0.1
+  YAW 15
+  PITCH 2
+}
+END_STROKE
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(timeline.flights().len(), 1);
+    let flight = &timeline.flights()[0];
+    assert_eq!(flight.name, "jiskra");
+    assert_eq!(flight.layer, "jiskry");
+    assert!((flight.start - 0.8).abs() < 1e-5);
+    assert!((flight.end - 1.8).abs() < 1e-5);
+    assert!(
+        (timeline.scene_end() - without_flight.scene_end()).abs() < 1e-5,
+        "a flight must not extend or shorten the main program"
+    );
+    assert_eq!(timeline.end_pose(), without_flight.end_pose());
+    assert_eq!(timeline.end_pose_time(), without_flight.end_pose_time());
+
+    // The spark does not exist before its start, and the spiral keeps growing
+    // at the same time as the flight.
+    let before = evaluate(&timeline, 0.5);
+    assert!(before.strokes.iter().all(|stroke| stroke.name != "spark"));
+    let during = evaluate(&timeline, 1.3);
+    let spark = during
+        .strokes
+        .iter()
+        .find(|stroke| stroke.name == "spark")
+        .expect("the spark is visible while it flies");
+    assert_eq!(spark.layer, "jiskry");
+    assert!(
+        spark.vertices.len() >= 2 && spark.vertices[1].position.y < 1.0,
+        "the spark must be only partly grown at 1.3 s"
+    );
+    let coil = during
+        .strokes
+        .iter()
+        .find(|stroke| stroke.name == "coil")
+        .expect("the spiral is visible too");
+    let full_coil = evaluate(&timeline, timeline.scene_end())
+        .strokes
+        .into_iter()
+        .find(|stroke| stroke.name == "coil")
+        .unwrap();
+    assert!(
+        coil.vertices.len() < full_coil.vertices.len(),
+        "the future of the spiral must not be shown early"
+    );
+
+    let pose = timeline.flight_pose_at("jiskra", 1.3).unwrap();
+    assert!((pose.position.y - 0.5).abs() < 1e-4);
+    assert!((pose.position.z - 1.0).abs() < 1e-4);
+    assert_eq!(
+        timeline.pose_at(1.3).position,
+        without_flight.pose_at(1.3).position,
+        "the flight must not move the main Wisp"
+    );
+    assert_eq!(
+        evaluate(&timeline, 1.3).wisp,
+        timeline.pose_at(1.3).position
+    );
+}
+
+#[test]
+fn two_flights_keep_their_own_cursor_and_repeat_stays_relative() {
+    let timeline = compile(
+        r#"FLIGHT first AT 0 LAYER jiskry {
+  POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0
+  REPEAT 2 {
+    FORWARD 1 OVER 1
+  }
+  OFFSET -0.5 SET LAYER jiskry MATERIAL pink
+}
+
+FLIGHT second AT 3 LAYER jiskry {
+  POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0
+  FORWARD 2 OVER 1
+}
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(timeline.flights().len(), 2);
+    assert!((timeline.flights()[0].end - 2.0).abs() < 1e-5);
+    assert!((timeline.flights()[1].start - 3.0).abs() < 1e-5);
+    assert!((timeline.flights()[1].end - 4.0).abs() < 1e-5);
+    assert!((timeline.scene_end() - 4.0).abs() < 1e-5);
+    assert!((timeline.events()[0].time - 1.5).abs() < 1e-5);
+    assert!(
+        (timeline.flight_pose_at("first", 2.0).unwrap().position.y - 2.0).abs() < 1e-4,
+        "REPEAT inside a flight continues from the flight's own cursor"
+    );
+    assert!(
+        (timeline.flight_pose_at("second", 4.0).unwrap().position.y - 2.0).abs() < 1e-4,
+        "the second flight starts at its own pose, not where the first ended"
+    );
+    assert!(
+        (timeline.flight_pose_at("first", 4.0).unwrap().position.y - 2.0).abs() < 1e-4,
+        "a later flight must not move the earlier one"
+    );
+}
+
+#[test]
+fn flight_poses_support_starting_upside_down() {
+    let timeline = compile(
+        r#"FLIGHT loop AT 0 LAYER l {
+  POSE 0 0 0 HEADING 0 0 -1 RIGHT 1 0 0
+  FORWARD 1 OVER 1
+}
+"#,
+    )
+    .unwrap();
+
+    let pose = timeline.flight_pose_at("loop", 1.0).unwrap();
+    assert!(pose.heading.z < -0.999);
+    assert!(
+        (pose.position.z + 1.0).abs() < 1e-4,
+        "FORWARD follows the supplied heading, got {}",
+        pose.position
+    );
+}
+
+#[test]
+fn invalid_flights_are_reported_with_a_line_and_column() {
+    let zero_axis = compile("FLIGHT x AT 0 LAYER l {\n  POSE 0 0 0 HEADING 0 0 0 RIGHT 1 0 0\n}\n")
+        .unwrap_err();
+    assert!(zero_axis.contains("axes must not be zero"), "{zero_axis}");
+    assert!(zero_axis.contains("line 2"), "{zero_axis}");
+
+    let parallel = compile("FLIGHT x AT 0 LAYER l {\n  POSE 0 0 0 HEADING 0 1 0 RIGHT 0 2 0\n}\n")
+        .unwrap_err();
+    assert!(parallel.contains("must not be parallel"), "{parallel}");
+
+    let nested = compile(
+        "FLIGHT x AT 0 LAYER l {\n  POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0\n  FLIGHT y AT 0 LAYER l {\n    POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0\n  }\n}\n",
+    )
+    .unwrap_err();
+    assert!(nested.contains("nested"), "{nested}");
+
+    let inside_repeat = compile(
+        "REPEAT 2 {\n  FLIGHT y AT 0 LAYER l {\n    POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0\n  }\n}\n",
+    )
+    .unwrap_err();
+    assert!(inside_repeat.contains("inside REPEAT"), "{inside_repeat}");
+
+    let missing_pose = compile("FLIGHT x AT 0 LAYER l {\n  WAIT 1\n}\n").unwrap_err();
+    assert!(
+        missing_pose.contains("must start with a POSE"),
+        "{missing_pose}"
+    );
+
+    let pose_outside = compile("POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0\n").unwrap_err();
+    assert!(pose_outside.contains("only allowed"), "{pose_outside}");
+
+    let duplicate = compile(
+        "FLIGHT x AT 0 LAYER l {\n  POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0\n}\nFLIGHT x AT 1 LAYER l {\n  POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0\n}\n",
+    )
+    .unwrap_err();
+    assert!(duplicate.contains("duplicate FLIGHT name"), "{duplicate}");
+
+    let negative = compile("FLIGHT x AT -1 LAYER l {\n  POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0\n}\n")
+        .unwrap_err();
+    assert!(negative.contains("cannot be negative"), "{negative}");
+}
+
+#[test]
 fn late_spark_acceptance_states() {
     let timeline = compile(&late_spark_source()).unwrap();
     assert_eq!(timeline.scene_end(), 5.0);
@@ -424,4 +631,27 @@ fn boundaries_keep_very_short_intervals() {
         "short boundary was dropped: {:?}",
         timeline.boundaries()
     );
+}
+
+#[test]
+fn a_refused_flight_move_explains_the_event_order_in_czech() {
+    use wisp_shader_creator::timeline::explain_event_order_error;
+
+    // The event stays at 1.0 s while its stroke moves with the flight.
+    let source = r#"FLIGHT jiskra AT 1.2 LAYER let {
+POSE 0 0 1 HEADING 0 1 0 RIGHT 1 0 0
+BEGIN_STROKE kometa MATERIAL cyan
+FORWARD 0.3 OVER 0.3
+END_STROKE
+}
+AT 1.0 SET STROKE kometa MATERIAL pink
+"#;
+    let error = compile(source).expect_err("the event runs before its stroke exists");
+    let explanation = explain_event_order_error(&error).expect("the failure gets a Czech reason");
+
+    assert!(explanation.contains("dřív, než tento cíl vznikne"));
+    assert!(explanation.contains("kometa"));
+
+    // Other failures keep their compiler message.
+    assert!(explain_event_order_error("line 1:1: POSE is only allowed inside FLIGHT").is_none());
 }

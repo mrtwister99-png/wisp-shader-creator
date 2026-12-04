@@ -133,6 +133,51 @@ pub fn remove_source_command(source: &str, line_index: usize) -> Result<String, 
     Ok(source)
 }
 
+/// The flat assembly the demo effect is cut from. `SPIRAL_AND_SPARK_EFFECT` is
+/// exactly what `effect::create_effect` makes of it plus one more placement.
+pub const SPIRAL_AND_SPARK_FLIGHTS: &str = r#"LAYER spirala
+FLIGHT spirala AT 0 LAYER spirala {
+    POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0
+    BEGIN_STROKE vlakno MATERIAL cyan
+    REPEAT 24 {
+        FORWARD 0.25 OVER 0.1
+        YAW 15
+        PITCH 2
+    }
+    END_STROKE
+}
+
+FLIGHT jiskra AT 0.8 LAYER jiskry {
+    POSE 0 0 1 HEADING 0 1 0 RIGHT 1 0 0
+    BEGIN_STROKE jiskra_tah MATERIAL pulse
+    FORWARD 1 OVER 1
+    END_STROKE
+}
+"#;
+
+pub const SPIRAL_AND_SPARK_EFFECT: &str = r#"LAYER spirala
+EFFECT kouzlo {
+    FLIGHT spirala AT 0 LAYER spirala {
+        POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0
+        BEGIN_STROKE vlakno MATERIAL cyan
+        REPEAT 24 {
+            FORWARD 0.25 OVER 0.1
+            YAW 15
+            PITCH 2
+        }
+        END_STROKE
+    }
+    FLIGHT jiskra AT 0.8 LAYER jiskry {
+        POSE 0 0 1 HEADING 0 1 0 RIGHT 1 0 0
+        BEGIN_STROKE jiskra_tah MATERIAL pulse
+        FORWARD 1 OVER 1
+        END_STROKE
+    }
+}
+PLACE kouzlo AT 0 POS 0 0 0 ROTATE 0
+PLACE kouzlo AT 5.5 POS 5 0 1 ROTATE 90
+"#;
+
 impl Project {
     /// A new, empty project: no program, the standard materials, scene time
     /// zero, playback stopped and no layers.
@@ -174,6 +219,28 @@ WAIT 3
                 name: "ink".to_string(),
                 visible: true,
             }],
+            camera: CameraSettings::default(),
+        }
+    }
+
+    /// The assembled demo of the effect milestone: a spiral and a spark as two
+    /// flights, joined into `kouzlo` and placed twice.
+    pub fn spiral_and_spark_effect() -> Self {
+        Self {
+            version: 1,
+            name: "Kouzlo · spirála a jiskra".to_string(),
+            source: SPIRAL_AND_SPARK_EFFECT.to_string(),
+            materials: crate::material::default_materials(),
+            layer_visibility: vec![
+                LayerVisibility {
+                    name: "spirala".to_string(),
+                    visible: true,
+                },
+                LayerVisibility {
+                    name: "jiskry".to_string(),
+                    visible: true,
+                },
+            ],
             camera: CameraSettings::default(),
         }
     }

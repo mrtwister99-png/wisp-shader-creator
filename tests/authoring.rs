@@ -1,5 +1,7 @@
 use glam::{Vec2, Vec3};
-use wisp_shader_creator::authoring::{material_event, repeat_block, EventMode, Gesture};
+use wisp_shader_creator::authoring::{
+    material_event, repeat_block, EventMode, Gesture, SAMPLE_SECONDS,
+};
 use wisp_shader_creator::dsl::{Command, Direction, TargetKind};
 use wisp_shader_creator::editor::EditorModel;
 use wisp_shader_creator::timeline::{compile_source, evaluate, Pose};
@@ -17,6 +19,159 @@ fn program_with_stroke(commands: Vec<Command>) -> String {
         .unwrap();
     editor.insert_into_many(&[0], commands).unwrap();
     editor.source().to_string()
+}
+
+/// The first steering command in the saved program, with the flight time that
+/// was written before it.
+fn turn_offset(commands: &[Command]) -> f32 {
+    let mut offset = 0.0;
+    for command in commands {
+        match command {
+            Command::Move { duration, .. } => offset += duration,
+            Command::Yaw { .. } | Command::Pitch { .. } => return offset,
+            _ => {}
+        }
+    }
+    f32::INFINITY
+}
+
+fn straight_then_turn(frames: &[(f32, Vec2)]) -> (Vec<Command>, Pose) {
+    let mut gesture = Gesture::new(Pose::default(), Some(Direction::Forward));
+    for (dt, mouse) in frames {
+        gesture.advance(*dt, *mouse);
+    }
+    let pose = gesture.pose();
+    (gesture.finish(), pose)
+}
+
+#[test]
+fn a_turn_never_moves_the_straight_flight_that_came_before_it() {
+    // One second straight, then a quarter turn to the left, then straight on.
+    let mut frames = vec![(0.1_f32, Vec2::ZERO); 10];
+    frames.push((0.1, Vec2::new(-450.0, 0.0)));
+    frames.extend(vec![(0.1_f32, Vec2::ZERO); 5]);
+    let (commands, live_end) = straight_then_turn(&frames);
+
+    assert!(
+        turn_offset(&commands) >= 0.9,
+        "the turn must be written after the flight that preceded it, got {commands:?}"
+    );
+
+    let timeline = compile_source(&program_with_stroke(commands.clone())).unwrap();
+    for time in [0.25_f32, 0.5, 0.75, 1.0] {
+        let pose = timeline.pose_at(time);
+        assert!(
+            pose.position.distance(Vec3::new(0.0, time, 0.0)) < 1e-4,
+            "the turn changed the already flown segment at {time} s: {}",
+            pose.position
+        );
+        assert!(pose.heading.dot(Vec3::Y) > 0.9999);
+    }
+    let after_turn = timeline.pose_at(1.6);
+    assert!(
+        after_turn.heading.dot(Vec3::Y) < 0.99,
+        "the turn must change the heading after it was made"
+    );
+    assert!(
+        timeline.pose_at(1.6).position.distance(live_end.position) < 0.05,
+        "the replay must end where the live flight ended"
+    );
+}
+
+#[test]
+fn the_same_timed_input_replays_identically_at_different_frame_rates() {
+    let mut fine = vec![(0.1_f32, Vec2::ZERO); 10];
+    fine.push((0.1, Vec2::new(-450.0, 0.0)));
+    fine.extend(vec![(0.1_f32, Vec2::ZERO); 10]);
+
+    // One 0.45 s frame (four and a half samples) carries the turn.
+    let mut coarse = vec![(0.1_f32, Vec2::ZERO); 10];
+    coarse.push((0.45, Vec2::new(-450.0, 0.0)));
+    coarse.extend(vec![(0.1_f32, Vec2::ZERO); 5]);
+
+    let (fine_commands, fine_end) = straight_then_turn(&fine);
+    let (coarse_commands, coarse_end) = straight_then_turn(&coarse);
+    let fine_timeline = compile_source(&program_with_stroke(fine_commands.clone())).unwrap();
+    let coarse_timeline = compile_source(&program_with_stroke(coarse_commands)).unwrap();
+
+    for timeline in [&fine_timeline, &coarse_timeline] {
+        for time in [0.25_f32, 0.5, 0.75, 1.0] {
+            let pose = timeline.pose_at(time);
+            assert!(
+                pose.position.distance(Vec3::new(0.0, time, 0.0)) < 1e-4,
+                "a long frame must not backfill the turn into the first second: {time} s -> {}",
+                pose.position
+            );
+        }
+    }
+    assert!(
+        (fine_timeline.scene_end() - 2.1).abs() < 0.05,
+        "total duration must match the timed input, got {}",
+        fine_timeline.scene_end()
+    );
+    assert!(
+        (coarse_timeline.scene_end() - 1.95).abs() < 0.1,
+        "the long frame must keep the total duration, got {}",
+        coarse_timeline.scene_end()
+    );
+    assert!(fine_timeline.pose_at(1.55).heading.dot(Vec3::Y) < 0.99);
+    assert!(coarse_timeline.pose_at(1.9).heading.dot(Vec3::Y) < 0.99);
+    assert!(
+        fine_end.heading.dot(coarse_end.heading) > 0.9999,
+        "both layouts must end on the same heading"
+    );
+}
+
+#[test]
+fn a_straight_hold_grows_the_live_trail_before_the_key_is_released() {
+    let mut gesture = Gesture::new(Pose::default(), Some(Direction::Forward));
+    for _ in 0..5 {
+        gesture.advance(0.1, Vec2::ZERO);
+    }
+
+    let live = gesture.snapshot();
+    let distance: f32 = live
+        .iter()
+        .map(|command| match command {
+            Command::Move { distance, .. } => *distance,
+            _ => 0.0,
+        })
+        .sum();
+    assert!(
+        (distance - 0.5).abs() < 1e-4,
+        "the preview must already contain the held flight: {live:?}"
+    );
+
+    let finished = gesture.finish();
+    assert_eq!(finished.len(), 1, "a straight hold is one movement command");
+    match finished[0] {
+        Command::Move {
+            distance, duration, ..
+        } => {
+            assert!((distance - 0.5).abs() < 1e-4);
+            assert!((duration - 0.5).abs() < 1e-4);
+        }
+        ref other => panic!("expected one movement, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_holding_flight_is_sampled_on_a_fixed_grid() {
+    let mut gesture = Gesture::new(Pose::default(), Some(Direction::Forward));
+    gesture.advance(0.05, Vec2::ZERO);
+    let early = gesture.snapshot();
+    gesture.advance(0.05, Vec2::new(0.0, 1.0));
+    let sampled = gesture.snapshot();
+    let preview_time: f32 = sampled
+        .iter()
+        .map(|command| match command {
+            Command::Move { duration, .. } => *duration,
+            _ => 0.0,
+        })
+        .sum();
+    assert!((preview_time - 0.1).abs() < 1e-4);
+    assert!(!early.is_empty());
+    assert!(preview_time + SAMPLE_SECONDS <= gesture.elapsed() + SAMPLE_SECONDS);
 }
 
 #[test]

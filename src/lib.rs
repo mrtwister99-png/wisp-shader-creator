@@ -1,7 +1,10 @@
 pub mod authoring;
 pub mod dsl;
 pub mod editor;
+pub mod effect;
+pub mod history;
 pub mod material;
+pub mod persist;
 pub mod program;
 pub mod renderer;
 pub mod text;

@@ -1,5 +1,5 @@
 use glam::{Vec2, Vec3};
-use wisp_shader_creator::viewport::Camera;
+use wisp_shader_creator::viewport::{Camera, ViewBasis};
 
 #[test]
 fn frame_drawing_fits_points_strokes_and_movement_endpoints() {
@@ -25,6 +25,23 @@ fn camera_zoom_is_bounded() {
     assert_eq!(camera.distance, 0.5);
     camera.zoom(-1_000_000.0);
     assert_eq!(camera.distance, 1000.0);
+}
+
+#[test]
+fn first_person_look_rotates_only_the_view_basis() {
+    let position = Vec3::new(1.0, 2.0, 3.0);
+    let basis = ViewBasis::first_person(position, Vec3::Y, Vec3::X);
+    let looked = ViewBasis::first_person_look(position, Vec3::Y, Vec3::X, 0.5, 0.3);
+
+    assert_eq!(looked.position, position);
+    assert!(looked.forward.dot(basis.forward) < 0.999);
+    assert!((looked.forward.length() - 1.0).abs() < 1e-5);
+    assert!(looked.right.dot(looked.forward).abs() < 1e-5);
+    assert!(looked.up.dot(looked.forward).abs() < 1e-5);
+
+    let unchanged = ViewBasis::first_person_look(position, Vec3::Y, Vec3::X, 0.0, 0.0);
+    assert!((unchanged.forward - basis.forward).length() < 1e-5);
+    assert!((unchanged.right - basis.right).length() < 1e-5);
 }
 
 #[test]

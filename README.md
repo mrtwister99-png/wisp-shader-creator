@@ -2,10 +2,12 @@
 
 Wisp Shader Creator is a native Rust desktop editor for building animated
 drawings with a small, validated command language and typed material rules.
-The current release is **Wisp 1.2 (Phase 3)**, which adds keyboard and
-first-person authoring on top of **Wisp 1.1**: the complete Late Spark can be
-built from command tiles without typing DSL, the user interface is Czech, and
-every DSL command has a full inspector form.
+The current release is **Wisp 1.3**, which adds reusable effects on top of
+**Wisp 1.2**: an assembly of flights can be dragged past the end of the scene,
+saved as one named `EFFECT`, and placed again elsewhere, rotated and at another
+time. The complete Late Spark can be built from command tiles without typing
+DSL, the user interface is Czech, and every DSL command has a full inspector
+form.
 
 ## Run
 
@@ -86,8 +88,10 @@ In first person the right mouse button steers the Wisp: pull the mouse toward
 you to raise the nose, push away to lower it, move left/right to turn. Steering
 without W turns in place, steering with W bends the flown path, and releasing
 the button keeps the final heading. Vertical pitch is not clamped, so a full
-upside-down loop works; the keyboard arrows stay non-inverted. The renderer
-hides the Wisp's own marker on the camera.
+upside-down loop works; the keyboard arrows stay non-inverted. The left mouse
+button only looks around: it rotates the view without changing the Wisp's
+heading or path, and releasing it returns the view ahead. The renderer hides
+the Wisp's own marker on the camera.
 
 R records movement, turns, mouse steering, tilt and explicit waits as one
 transaction. The second R asks for the total execution count and inserts one
@@ -99,6 +103,48 @@ earlier work.
 Worked example: Mezerník zapne stopu → drž W a pravé tlačítko → táhni myš k sobě
 a vykresli smyčku → pusť W → Mezerník ukončí stopu.
 
+## Flights on a shared timeline
+
+A layer says where new points and strokes belong; a flight says when and from
+where one Wisp flies. Move the playhead, position the authoring Wisp, pick the
+layer and click **Nahrát průlet od tohoto času**. The panel shows the flight
+name, layer, start time and start position; choosing a layer never moves the
+pose, the camera or the time. **Spustit záznam** starts the shared clock, so the
+original scene plays while the new Wisp is flown and waiting is recorded as
+`WAIT`. **Dokončit průlet** appends one `FLIGHT` block, **Zahodit průlet**
+leaves the program untouched, and a flight that does not compile is reported as
+an error rather than a save. During recording the whole scene is evaluated at
+the current global time, so the future of the spiral is never shown finished.
+
+The finished block is one expandable **Průlet · name** tile with editable
+commands including `POSE`. The inspector edits the flight's start time and
+layer; changing the start shifts only that flight. The timeline draws a named
+row for every flight with its range on the same scale. The ruler always shows
+some room behind the last command and grows when a drag reaches its right edge,
+so a flight can be dragged past the current end of the scene; the preview stays
+under the cursor, the playhead never moves, and the release extends the scene
+to the new end. The canonical source is in the [DSL reference](docs/DSL_REFERENCE.md)
+and the workflow in the [user guide](docs/UZIVATELSKY_NAVOD.md).
+
+## Reusable effects
+
+Pick the flights that form one assembly (click a row, Ctrl+click for more),
+name the effect, and click **Vytvořit efekt z výběru** in the **Efekty** panel.
+The origin defaults to the start position of the first selected flight, so
+creating the effect changes nothing visible: the original assembly becomes the
+first placement at the same place and time, and it is never drawn twice. Time
+zero of the definition is the start of its earliest flight, which keeps the
+delay between the spiral and the spark.
+
+**Vložit umístění** adds another copy of the same definition; its **začátek**,
+**pozice** and **otočení Z** belong to that copy only. Editing the definition
+itself changes every placement. Each placement has its own objects and birth
+times, so an `age`-based material starts fresh in every copy and a material
+event in one copy can never recolour another. Creation, insertion and each
+placement move are separate undo steps. Effects live in the program source
+(`EFFECT` / `PLACE`), so they survive save and load with no editor state, and
+older projects load unchanged.
+
 ## Timeline and inspection
 
 The timeline exposes the compiler's resolved times. Movement spans, material
@@ -106,7 +152,9 @@ event markers and the playhead share one scale; clicking a marker pauses
 playback and seeks exactly to that event time, even inside a movement.
 **Další krok** advances to the next distinct boundary without an epsilon,
 **Pauza** freezes shader time as well, and **Sledovat konec** is a persistent
-follow mode distinct from the one-shot **Ukázat výsledek**.
+follow mode distinct from the one-shot **Ukázat výsledek**. The playhead can be
+dragged along the ruler to scrub forward and backward, and the wheel zooms in
+fine steps for close inspection.
 
 The inspector shows the resolved scene time for events, the execution count
 and time range for repeated events, and the calculation for relative events
@@ -120,8 +168,8 @@ otherwise the compiler reports a diagnostic.
   frame-fit camera controls, plus first-person flight with a shared orientation
   model. Points carry a material-coloured outer ring so the active material is
   visible directly in the drawing.
-- Play, Pause, Step, Reset, Instant, Follow End, exact slider scrubbing,
-  movement spans, and clickable event markers.
+- Play, Pause, Step, Reset, Instant, Follow End, exact slider and draggable
+  playhead scrubbing, movement spans, and clickable event markers.
 - Czech UI with the fixed design palette `#dedede`, `#5c0000` and `#58bbf5`,
   plus unrestricted artwork colours.
 - AST-backed categorized tiles, nested repeat and stroke groups, insertion,
@@ -130,10 +178,31 @@ otherwise the compiler reports a diagnostic.
 - Full inspector forms for Vrstva, Přesun na, Bod, Tah, Pohyb, Otočení, Čekat,
   Opakovat and Událost, including target and material selection, with unique
   name generation and atomic renaming.
+- Finished flights are cards on the timeline: clicking a named `Průlet` row
+  selects the block, dragging the row moves its start (Esc cancels) through the
+  same operation as the inspector field, and the initial POSE and path shape
+  stay untouched. A move that would make an event run before its target is
+  refused in Czech and the last valid scene stays.
+- New materials and copies can be created in the **Materiály** panel; a draft
+  is separate from the confirmed rule, so an invalid expression is reported and
+  never replaces the last working rule. The `chladnouci_jiskra` example cools by
+  `age`, so a moved flight still draws a bright tip.
+- One shared undo/redo history for confirmed edits (flight completion, flight
+  drag, material apply, material creation, card edits) with `Zpět`/`Znovu` and
+  Ctrl+Z / Ctrl+Shift+Z; typing in one field is a single step.
 - Typed material expressions validated as WGSL with Naga; failed edits retain
   the last valid material.
-- Layer visibility, Late Spark and Neon Helix examples, and versioned project
-  JSON containing source, materials, layer visibility, and camera settings.
+- Reusable effects: one `EFFECT` definition with any number of `PLACE`
+  placements, each with its own start, position and world-Z rotation, isolated
+  objects and internal timing, and a Czech refusal when a selection would depend
+  on the rest of the program.
+- Layer visibility, the Late Spark, Neon Helix and **Kouzlo · spirála a jiskra**
+  examples, and versioned project JSON containing source, materials, layer
+  visibility, and camera settings.
+- **Uložit**, **Uložit jako…** and **Otevřít…** with native file dialogs, a
+  remembered active path, an unsaved-work prompt (Uložit / Zahodit / Zrušit)
+  before New, Open, sample loads and window close, validation before an open
+  scene is replaced, and an atomic temporary-file write.
 
 ## Documentation
 
@@ -157,10 +226,14 @@ cargo test --locked
 cargo run
 ```
 
-The automated suite currently runs 103 tests covering parsing, timeline
-evaluation and ordering, editor/model behaviour, material compilation, renderer
-renderer data, viewport math, project serialization, and deterministic
-keyboard/flight authoring with replay. A successful build does not
+The automated suite currently runs 178 tests covering parsing, timeline
+evaluation and ordering, flights and their independent poses, editor/model
+behaviour, material compilation, renderer data, viewport math, project
+serialization, deterministic keyboard/flight authoring with replay, the shared
+undo/redo history, flight selection and start moves, dragging a flight beyond
+the end of the scene (press, move past the right edge, release or Esc),
+draft-versus-confirmed materials, effect creation and placement isolation, and
+safe project files written to temporary paths. A successful build does not
 replace a hands-on visual check of the native window.
 
 Shortest manual check: run `cargo run`, open **The Late Spark**, click the
@@ -169,14 +242,17 @@ turns pink.
 
 ## Known limitations
 
-- Save and Load use `wisp-project.json` in the current working directory; there
-  is no file-picker dialog.
+- The history covers the document, not the camera: an undo does not restore the
+  viewport orientation.
+- Effects change only a placement's start, position and rotation about world
+  Z; playback speed, scale, nesting and sharing between projects are not
+  available yet.
 - Text editing supports the full DSL; the tile inspector covers every command,
   but some fields are intentionally limited to the values the DSL accepts.
 - Tile mutations canonicalize the AST as source and may remove source comments.
 - Material rules use a deliberately restricted expression language rather than
   arbitrary WGSL.
-- The native window has not been walked through manually in this environment,
-  and nobody flew the loop here with a physical mouse and keyboard; automated
-  tests and a successful launch do not prove every DPI, GPU and interaction
-  scenario.
+- The native window opened without an error in this environment, but nobody
+  walked through the controls with a physical mouse and keyboard here;
+  automated tests and a successful launch do not prove every DPI, GPU and
+  interaction scenario.

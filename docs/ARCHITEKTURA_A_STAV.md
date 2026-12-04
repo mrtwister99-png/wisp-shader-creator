@@ -45,7 +45,12 @@ Kompilátor také ukládá vzorky pózy (`Pose`: pozice, heading, right) po kaž
 příkazu; `pose_at` a `end_pose` jsou jediný zdroj orientace pro první osobu a
 replay. Absolutní `AT` událost za koncem kreslení kurzor neposouvá.
 Evaluace rekonstruuje polohu Wispa, částečný tah a materiály pro libovolný
-scénický čas, včetně zpětného seeku a `GOTO`.
+scénický čas, včetně zpětného seeku a `GOTO`. Každé umístění efektu (`PLACE`)
+se kompiluje s vlastním transformem (posun, otočení kolem Z, časový posun
+definice) a s vlastním `scope`: body, tahy i materiálové události platí jen
+uvnitř jednoho umístění, takže kopie se navzájem nepřebarví. `FlightInfo` nese
+kromě jména i jedinečný `key` (`effect#umisteni/průlet`) a odkaz na umístění,
+takže tažení řádku posouvá celé umístění a zachová vnitřní načasování.
 
 ### `src/authoring.rs`
 
@@ -84,7 +89,36 @@ parseru.
 ### `src/program.rs`
 
 Definuje serializovatelný projekt verze 1, kameru, viditelnost vrstev,
-prázdný projekt `Nový projekt` a ukázkové programy The Late Spark a Neon Helix.
+prázdný projekt `Nový projekt` a ukázkové programy The Late Spark, Neon Helix a
+Kouzlo · spirála a jiskra. Ukázka efektu je přesně to, co `effect.rs` vytvoří
+z ploché sestavy `SPIRAL_AND_SPARK_FLIGHTS` plus jedno vložené umístění; test to
+hlídá, aby se ukázka nerozešla s funkcí.
+
+### `src/effect.rs`
+
+Vytváří efekt z vybraných průletů a přidává umístění, celé bez UI: vrátí nový
+zdroj, který volající nejdřív zkompiluje a teprve pak nahradí scénu. Odmítne
+skrytou závislost (průlet mění objekt mimo výběr, nebo okolní program odkazuje
+dovnitř výběru), neplatný název i událost před časovou nulou efektu, vždy
+s českým vysvětlením a názvem překážejícího odkazu. Definice se zapíšou jako
+`EFFECT` a `PLACE` do zdrojového programu, takže je ukládá a načítá stejný
+soubor jako zbytek projektu a starší projekty zůstávají beze změny.
+
+### `src/history.rs`
+
+Jedna společná historie potvrzených editací dokumentu. Ukládá celé snímky
+(zdroj + materiálová pravidla), ne diffy, takže se nemůže rozejít se scénou.
+Vlastní `push`/`undo`/`redo`, ořez redo větve, sloučení souvislého psaní do
+jednoho kroku (`replace_current`) a limit 80 kroků. Živý náhled, kamera,
+playhead ani rozpracované dialogy do historie nevstupují.
+
+### `src/persist.rs`
+
+Práce s projektovými soubory bez UI a bez nativního dialogu: `serialize`,
+`read_project`, `write_project` přes dočasný soubor a přejmenování a
+`save_with_path_choice`, který dostane uzavření pro volbu cesty. Zrušený dialog
+je `SaveOutcome::Cancelled` a nic nemění. Dále drží `PendingAction` a návrh
+názvu souboru. Celé je testovatelné s dočasnými cestami a bez GPU.
 
 ### `src/text.rs`
 
@@ -122,24 +156,53 @@ libovolný WGSL, jen číselné výrazy, lokální proměnné a allowlist funkc�
 JSON obsahuje verzi, název, zdroj, materiály, viditelnost vrstev a nastavení
 kamery. Načítání připravuje a validuje veškerý obsah před aktualizací otevřeného
 projektu; neznámá verze, neplatná kamera, zdroj nebo materiál stav projektu
-nepřepíše. Soubor je nyní pevně `wisp-project.json` v pracovním adresáři.
+nepřepíše. **Uložit** píše do aktivního souboru, dosud neuložený projekt otevře
+**Uložit jako…**, **Otevřít…** načte jiný soubor. Nativní dialog (`rfd`) je jen
+zdrojem cesty; rozhodování o cestě i o neuložené práci žije v `src/persist.rs`.
+Zápis jde přes vedlejší dočasný soubor, který se přejmenuje na cíl, takže chyba
+nezničí poslední funkční kopii. Aktivní cesta se mění až po úspěšném zápisu
+nebo otevření. `wisp-project.json` je jen výchozí navrhované jméno a normálně
+se otevírá.
 
 ## Stav a ověření
 
-Fáze 2 (Wisp 1.1) i navazující autorská fáze (Wisp 1.2) jsou implementované:
-klávesové autorství, let v první osobě, řízení pravým tlačítkem a záznam
-vzoru. Fáze 2 zahrnuje prázdný projekt, typovanou paletu, skupiny, plný
+Fáze 2 (Wisp 1.1) i navazující autorské fáze (Wisp 1.2 a 1.3) jsou
+implementované: klávesové autorství, let v první osobě, řízení pravým tlačítkem,
+rozhlížení levým tlačítkem, záznam vzoru, historie, materiály, soubory,
+posun průletu za konec scény a znovupoužitelné efekty (`EFFECT`/`PLACE`). Rozhlížení mění pouze kameru první osoby,
+póza Wispa zůstává beze změny. Fáze 2 zahrnuje prázdný projekt, typovanou paletu, skupiny, plný
 inspektor, české texty, pořadí stejných časů a resolved časy. Poslední běh
 `cargo fmt --all -- --check`, `cargo check --locked` a `cargo test --locked`
-prošel 103 testy a 0 selháními. `cargo run` otevřel nativní okno, ale nikdo
-v tomto prostředí ručně neproletěl smyčku skutečnou myší a klávesnicí.
+prošel 178 testy a 0 selháními.
+
+Záznam jednoho letu je opravený: `Gesture` vzorkuje pohyb po 0,1 s absolutní
+mřížce, otočku zapisuje až do okna, ve kterém skutečně vznikla, a rovný let se
+ve viewportu prodlužuje už při držení. Následně přibyl blok `FLIGHT`: kompilátor
+vede samostatný kurzor, pózu i vrstvu každého průletu a `evaluate` vrací
+geometrii všech vrstev v jednom globálním čase. Během záznamu se scéna
+vyhodnocuje v běžícím globálním čase, ne na konci scény.
+
+Navazující fáze (dokončení po letu) přidala: výběr průletu kliknutím na řádek
+časové osy, tažení začátku průletu stejnou operací jako pole v inspektoru
+(včetně odmítnutí s českým vysvětlením), návrat do editoru po **Dokončit průlet**,
+společnou historii (**Zpět** / **Znovu**), oddělení rozpracovaného a potvrzeného
+materiálu včetně příkladu `chladnouci_jiskra`, a bezpečné souborové operace
+(Uložit / Uložit jako… / Otevřít… s potvrzením neuložené práce). Během záznamu
+průletu klávesnice patří průletu, takže fokus textového pole je zrušen a W
+nezačne psát do zdroje. `cargo run` v tomto prostředí nativní okno otevřel bez
+chyby v logu (12 s běhu, prázdný stderr), ale nikdo zde scénář „Spirála a
+jiskra“ neproletěl skutečnou myší a klávesnicí.
 
 ## Známá omezení
 
 - Inspektor pokrývá všechny příkazy, ale některá pole nabízejí jen hodnoty,
   které DSL přijímá; plná editace zůstává ve zdroji.
 - Tile mutace znovu formátuje AST a může odstranit komentáře.
-- Save/Load nemají dialog pro výběr cesty.
+- Historie sleduje dokument, ne kameru ani playhead.
 - Přesouvání dlaždic je řešeno tlačítky a zkratkami, ne drag-and-dropem.
 - Automatizované testy nepokrývají ruční vizuální kontrolu v každém DPI a GPU
   backendu; před vydáním je nutný native-window smoke test.
+- Průlet nelze vnořit do průletu, do `REPEAT` ani do otevřeného tahu; záznam
+  průletu používá vlastní tlačítka, klávesa R zůstává záznamem vzoru.
+- Změna začátku průletu v inspektoru posouvá celý průlet; absolutní `AT`
+  události uvnitř něj zůstávají absolutní.

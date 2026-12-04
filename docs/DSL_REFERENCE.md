@@ -34,6 +34,8 @@ příkazů v této části.
 | `REPEAT count { ... }` | viz níže | Rozbalí tělo opakovaně při kompilaci. |
 | `AT seconds SET KIND name MATERIAL material` | `AT 1.5 SET STROKE ribbon MATERIAL pulse` | Naplánuje událost na absolutní čas. |
 | `OFFSET signed_seconds SET KIND name MATERIAL material` | `OFFSET -1.5 SET POINT origin MATERIAL pink` | Naplánuje událost relativně ke kreslicímu kurzoru. |
+| `FLIGHT name AT seconds LAYER layer { … }` | viz níže | Pojmenovaný průlet s vlastním kurzorem, pózou a vrstvou. Jen na nejvyšší úrovni. |
+| `POSE x y z HEADING x y z RIGHT x y z` | `POSE 0 0 1 HEADING 0 1 0 RIGHT 1 0 0` | Počáteční póza průletu; jediné povolené místo je první příkaz v `FLIGHT`. |
 
 `KIND` je `POINT`, `STROKE` nebo `LAYER`. Závorku `{` pište na stejný řádek
 jako `REPEAT`; uzavírací `}` patří na samostatný řádek.
@@ -83,6 +85,108 @@ Při zpětném scrubbingu se materiálové události znovu vyhodnocují z počá
 Příkaz `OFFSET -1.5 SET POINT origin MATERIAL pink` je kanonický zápis
 relativní události; zdroj ukázky používá právě tento tvar a testy jej kompilují
 přímo z `Project::late_spark()`.
+
+## Průlety (`FLIGHT`)
+
+Průlet je skupina pohybových příkazů s vlastním začátkem na společné časové
+ose. Vrstva určuje, kam patří nové body a tahy; průlet určuje, kdy a odkud se
+letí. V jedné vrstvě může být více průletů a v projektu může být průletů
+libovolně mnoho (omezeno jen společnými limity).
+
+```text
+LAYER spirala
+BEGIN_STROKE coil MATERIAL pulse
+REPEAT 24 {
+  FORWARD 0.25 OVER 0.1
+  YAW 15
+  PITCH 2
+}
+END_STROKE
+
+FLIGHT jiskra AT 0.8 LAYER jiskry {
+  POSE 0 0 1 HEADING 0 1 0 RIGHT 1 0 0
+  BEGIN_STROKE spark MATERIAL cyan
+  FORWARD 1 OVER 1
+  END_STROKE
+}
+```
+
+Pravidla:
+
+- `FLIGHT` stojí na nejvyšší úrovni nebo přímo v bloku `EFFECT`: nesmí být
+  v `REPEAT`, v otevřeném tahu ani v jiném průletu. Uvnitř průletu je `REPEAT`
+  povolený a zůstává relativní k jeho kurzoru.
+- Jméno průletu je jedinečné mezi průlety. Startovní čas musí být konečný a
+  nezáporný.
+- Tělo začíná příkazem `POSE`, který nese polohu i obě osy. `HEADING` je směr
+  `FORWARD`, `RIGHT` je osa náklonu `PITCH`; díky tomu lze začít i vzhůru
+  nohama. Nulové nebo rovnoběžné osy jsou diagnostika s řádkem a sloupcem.
+- Tělo má vlastní kreslicí kurzor. V ukázce letí jiskra od 0,8 s do 1,8 s
+  globálního času, zatímco spirála roste od 0 do 2,4 s.
+- Konec průletu neposouvá kurzor ani pózu hlavního programu. Konec scény je
+  maximum konce hlavního programu, všech průletů a všech událostí.
+- `UP` a `DOWN` používají i uvnitř průletu světovou osu Z.
+- `OFFSET` uvnitř průletu se počítá od kurzoru průletu převedeného na globální
+  čas; `AT` zůstává materiálová událost, ne začátek pohybu. V průletu na
+  nejvyšší úrovni je `AT` absolutní, v průletu uvnitř `EFFECT` je relativní
+  k časové nule efektu.
+- Při shodném globálním čase rozhoduje pořadí rozbaleného zdroje, tedy i pořadí
+  průletu vůči hlavnímu programu.
+- Limity expanze a geometrie platí pro celý projekt, nikoli pro každý průlet
+  zvlášť.
+- Pózu konkrétního průletu vydává kompilátor (`Timeline::flight_pose_at`),
+  nezávisle na póze hlavního programu i na ostatních průletech.
+
+## Efekty (`EFFECT` a `PLACE`)
+
+Efekt je jedna definice z průletů a libovolný počet umístění. Definice stojí
+na nejvyšší úrovni a obsahuje jen bloky `FLIGHT`; jejich časy jsou relativní
+k časové nule efektu a jejich polohy k počátku umístění.
+
+```text
+EFFECT kouzlo {
+  FLIGHT spirala AT 0 LAYER spirala {
+    POSE 0 0 0 HEADING 0 1 0 RIGHT 1 0 0
+    BEGIN_STROKE vlakno MATERIAL cyan
+    REPEAT 24 {
+      FORWARD 0.25 OVER 0.1
+      YAW 15
+      PITCH 2
+    }
+    END_STROKE
+  }
+  FLIGHT jiskra AT 0.8 LAYER jiskry {
+    POSE 0 0 1 HEADING 0 1 0 RIGHT 1 0 0
+    BEGIN_STROKE jiskra_tah MATERIAL pulse
+    FORWARD 1 OVER 1
+    END_STROKE
+  }
+}
+PLACE kouzlo AT 0 POS 0 0 0 ROTATE 0
+PLACE kouzlo AT 5.5 POS 5 0 1 ROTATE 90
+```
+
+Pravidla:
+
+- `EFFECT` i `PLACE` stojí jen na nejvyšší úrovni; uvnitř efektu ani průletu
+  nejsou povolené. `EFFECT` musí obsahovat aspoň jeden `FLIGHT` a nic jiného.
+- Časová nula efektu je začátek jeho nejdřívějšího průletu. `FLIGHT … AT t`
+  uvnitř efektu je `t` sekund po časové nule a `AT` uvnitř těla je také
+  relativní k časové nule, takže každé umístění zachová stejné vzájemné
+  zpoždění. `OFFSET` zůstává relativní ke kurzoru průletu.
+- `PLACE effect AT čas POS x y z ROTATE stupně` je jedno umístění: světová
+  poloha počátku efektu, čas začátku a otočení kolem světové osy Z. Světová
+  poloha místa je `POS + Rz(ROTATE) * (místo v definici)`; osy `HEADING` a
+  `RIGHT` se otáčejí stejně. Bez otočení a v `POS` rovném počátku definice
+  vypadá umístění přesně jako původní sestava.
+- Každé umístění je vlastní rozsah (`scope`): jeho body, tahy i materiálové
+  události platí jen v něm. Událost v jedné kopii nemůže přebarvit objekt
+  v jiné kopii a každá kopie má vlastní čas vzniku objektů, takže `age`
+  začíná v každé kopii od nuly.
+- Umístění se v programu objevují v pořadí zápisu; konec scény je maximum přes
+  hlavní program, všechny průlety všech umístění a všechny události.
+- Definice se nekopíruje: úprava průletu uvnitř `EFFECT` se projeví ve všech
+  umístěních.
 
 ## Opakování a limity
 
@@ -141,3 +245,9 @@ nepovolené funkce. Materiálový zdroj je omezen na 16 KiB, 4 096 tokenů,
   projektovém inspektoru; neznámý materiál není validní shader rule.
 - Materiálová syntaxe je oddělená od DSL a má vlastní limity zdroje, tokenů,
   příkazů a hloubky výrazu.
+- Panel **Materiály** vytváří jen názvy použitelné v DSL: začátek písmenem bez
+  diakritiky nebo podtržítkem, pak písmena, číslice a podtržítko, nejvýš 32
+  znaků a vždy jedinečně. Název z panelu se do příkazů zapisuje beze změny.
+- Posun `AT` v bloku `FLIGHT` (v inspektoru nebo tažením na ose) mění jen
+  začátek průletu: `OFFSET` uvnitř se posune s ním, absolutní `AT` zůstane.
+  Změna, po které by událost nastala před vznikem cíle, se odmítne jako celek.
